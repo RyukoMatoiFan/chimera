@@ -1,5 +1,7 @@
+import math
 import re
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -37,6 +39,8 @@ class MergeConfig:
     output_dtype: torch.dtype
     per_key_rules: List[KeyRule]
     svd_rank: Optional[int]
+    auto_strength: bool = False
+    report: bool = False
 
 
 def parse_weights(text: str, count: int) -> List[float]:
@@ -299,6 +303,217 @@ def multislerp_merge(
     return merged.reshape(tensors[0].shape)
 
 
+def sample_conflict_ratio(
+    a: torch.Tensor, b: torch.Tensor, max_samples: int = 100_000, seed: int = 42
+) -> float:
+    a_flat = a.flatten()
+    b_flat = b.flatten()
+    n = a_flat.numel()
+    if n == 0:
+        return 0.0
+    if n > max_samples:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        idx = torch.randint(0, n, (max_samples,), generator=gen)
+        a_flat = a_flat[idx]
+        b_flat = b_flat[idx]
+    overlap = (a_flat != 0) & (b_flat != 0)
+    overlap_count = overlap.sum().item()
+    if overlap_count == 0:
+        return 0.0
+    sign_mismatch = ((a_flat.sign() != b_flat.sign()) & overlap).sum().item()
+    return sign_mismatch / overlap_count
+
+
+def estimate_density(
+    tensors: List[torch.Tensor],
+    max_samples_per_tensor: int = 1000,
+    seed: int = 42,
+) -> float:
+    samples = []
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    for t in tensors:
+        flat = t.flatten().abs()
+        n = flat.numel()
+        if n == 0:
+            continue
+        if n > max_samples_per_tensor:
+            idx = torch.randint(0, n, (max_samples_per_tensor,), generator=gen)
+            flat = flat[idx]
+        samples.append(flat)
+    if not samples:
+        return 0.5
+    all_samples = torch.cat(samples)
+    max_val = all_samples.max().item()
+    if max_val == 0:
+        return 0.5
+    noise_floor = max_val * 0.1
+    density = (all_samples > noise_floor).float().mean().item()
+    return max(0.1, min(0.9, density))
+
+
+def compute_auto_strengths(
+    adapters: List[Dict[str, torch.Tensor]],
+    weights: List[float],
+    keys: List[str],
+    dtype: torch.dtype,
+) -> Tuple[List[float], str]:
+    raw_l2 = []
+    for adapter in adapters:
+        norms = []
+        for key in keys:
+            if key in adapter:
+                norms.append(
+                    torch.linalg.vector_norm(adapter[key].to(dtype=dtype)).item()
+                )
+        mean_norm = sum(norms) / max(1, len(norms))
+        raw_l2.append(mean_norm)
+    effective = [abs(w) * n for w, n in zip(weights, raw_l2)]
+    current_energy = math.sqrt(sum(e * e for e in effective))
+    reference_energy = max(effective) if effective else 0.0
+    if current_energy == 0:
+        return list(weights), "no scaling needed (zero energy)"
+    scale = reference_energy / current_energy
+    new_weights = [w * scale for w in weights]
+    reasoning = (
+        f"auto-strength: raw_l2={[round(n, 4) for n in raw_l2]}, "
+        f"effective={[round(e, 4) for e in effective]}, "
+        f"scale={scale:.4f}, "
+        f"weights {[round(w, 4) for w in weights]} -> {[round(w, 4) for w in new_weights]}"
+    )
+    return new_weights, reasoning
+
+
+def extract_block_name(key: str) -> str:
+    cleaned = key
+    for prefix in ("lora_unet_", "lora_te_", "transformer.", "text_encoder."):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    match = re.search(r"([a-zA-Z_]+)\.(\d+)", cleaned)
+    if match:
+        return f"{match.group(1)}.{match.group(2)}"
+    parts = re.split(r"[._]", cleaned)
+    noise_words = {"weight", "lora", "A", "B", "alpha", "down", "up"}
+    filtered = [p for p in parts if p and p not in noise_words]
+    return ".".join(filtered[:3]) if filtered else key
+
+
+@dataclass
+class AdaptiveDecision:
+    key: str
+    method: str
+    density: float
+    majority_sign_method: str
+    conflict_ratio: float
+    magnitude_ratio: float
+    n_contributing: int
+    reasoning: str
+
+
+def adaptive_select_for_key(
+    tensors: List[torch.Tensor],
+    weights: List[float],
+    key: str,
+    seed: int = 42,
+) -> AdaptiveDecision:
+    contributing = [
+        (t, w) for t, w in zip(tensors, weights) if t.abs().sum().item() > 0
+    ]
+    n = len(contributing)
+    if n <= 1:
+        return AdaptiveDecision(
+            key=key,
+            method="linear",
+            density=1.0,
+            majority_sign_method="total",
+            conflict_ratio=0.0,
+            magnitude_ratio=0.0,
+            n_contributing=n,
+            reasoning=f"{n} contributor(s) -> linear",
+        )
+    conflicts = []
+    for i in range(len(contributing)):
+        for j in range(i + 1, len(contributing)):
+            conflicts.append(
+                sample_conflict_ratio(contributing[i][0], contributing[j][0], seed=seed)
+            )
+    avg_conflict = sum(conflicts) / max(1, len(conflicts))
+    norms = [torch.linalg.vector_norm(t).item() for t, _ in contributing]
+    max_norm = max(norms) if norms else 0.0
+    min_norm = min(norms) if norms else 0.0
+    mag_ratio = max_norm / min_norm if min_norm > 0 else 0.0
+
+    if avg_conflict <= 0.25:
+        return AdaptiveDecision(
+            key=key,
+            method="linear",
+            density=1.0,
+            majority_sign_method="total",
+            conflict_ratio=avg_conflict,
+            magnitude_ratio=mag_ratio,
+            n_contributing=n,
+            reasoning=f"conflict={avg_conflict:.3f}<=0.25 -> linear",
+        )
+    sign_method = "total" if mag_ratio > 2.0 else "frequency"
+    density = estimate_density([t for t, _ in contributing], seed=seed)
+    return AdaptiveDecision(
+        key=key,
+        method="ties",
+        density=density,
+        majority_sign_method=sign_method,
+        conflict_ratio=avg_conflict,
+        magnitude_ratio=mag_ratio,
+        n_contributing=n,
+        reasoning=f"conflict={avg_conflict:.3f}>0.25 -> ties(sign={sign_method}, density={density:.2f})",
+    )
+
+
+def build_merge_report(
+    decisions: List[AdaptiveDecision],
+    adapter_stats: Optional[List[Dict[str, object]]] = None,
+    auto_strength_info: Optional[str] = None,
+) -> str:
+    lines = ["=" * 60, "CHIMERA MERGE REPORT", "=" * 60, ""]
+
+    if adapter_stats:
+        lines.append("--- Adapter Stats ---")
+        for i, stats in enumerate(adapter_stats):
+            lines.append(
+                f"  Adapter {i}: L2={stats.get('mean_l2', 0):.4f}, keys={stats.get('key_count', 0)}"
+            )
+        lines.append("")
+
+    if auto_strength_info:
+        lines.append("--- Auto-Strength ---")
+        lines.append(f"  {auto_strength_info}")
+        lines.append("")
+
+    if decisions:
+        block_map: Dict[str, List[AdaptiveDecision]] = {}
+        for d in decisions:
+            block = extract_block_name(d.key)
+            block_map.setdefault(block, []).append(d)
+
+        lines.append("--- Block Strategy Map ---")
+        symbols = {"linear": "====", "ties": "####"}
+        for block in sorted(block_map.keys()):
+            methods_in_block = set(d.method for d in block_map[block])
+            sym_parts = [symbols.get(m, "????") for m in sorted(methods_in_block)]
+            lines.append(f"  {block:40s} {' '.join(sym_parts)} ({len(block_map[block])} keys)")
+        lines.append("")
+
+        method_counts: Dict[str, int] = {}
+        for d in decisions:
+            method_counts[d.method] = method_counts.get(d.method, 0) + 1
+        lines.append("--- Strategy Counts ---")
+        for method, count in sorted(method_counts.items()):
+            lines.append(f"  {method}: {count}")
+        lines.append("")
+
+    lines.append("=" * 60)
+    return "\n".join(lines)
+
+
 def merge_tensor(
     tensors: List[torch.Tensor],
     config: MergeConfig,
@@ -387,6 +602,8 @@ def select_config_for_key(key: str, config: MergeConfig) -> MergeConfig:
                 output_dtype=config.output_dtype,
                 per_key_rules=config.per_key_rules,
                 svd_rank=config.svd_rank if rule.svd_rank is None else rule.svd_rank,
+                auto_strength=config.auto_strength,
+                report=config.report,
             )
     return config
 
@@ -604,8 +821,38 @@ def merge_loras_generic(
         for key in keys:
             print(key)
         return merged
+
+    weights = list(config.weights)
+    auto_strength_info: Optional[str] = None
+    if config.auto_strength:
+        weights, auto_strength_info = compute_auto_strengths(
+            adapters, config.weights, keys, config.dtype
+        )
+
+    decisions: List[AdaptiveDecision] = []
     for key in keys:
         per_config = select_config_for_key(key, config)
+        if config.auto_strength:
+            per_config = MergeConfig(
+                method=per_config.method,
+                weights=weights,
+                normalize=per_config.normalize,
+                density=per_config.density,
+                majority_sign_method=per_config.majority_sign_method,
+                seed=per_config.seed,
+                lambda_=per_config.lambda_,
+                t=per_config.t,
+                epsilon=per_config.epsilon,
+                include=per_config.include,
+                exclude=per_config.exclude,
+                union=per_config.union,
+                dtype=per_config.dtype,
+                output_dtype=per_config.output_dtype,
+                per_key_rules=per_config.per_key_rules,
+                svd_rank=per_config.svd_rank,
+                auto_strength=per_config.auto_strength,
+                report=per_config.report,
+            )
         tensors: List[torch.Tensor] = []
         shapes: List[torch.Size] = []
         for a in adapters:
@@ -627,11 +874,82 @@ def merge_loras_generic(
                 filled.append(a[key].to(dtype=per_config.dtype))
             else:
                 filled.append(torch.zeros(shape, dtype=per_config.dtype))
+
+        if per_config.method == "adaptive":
+            decision = adaptive_select_for_key(
+                filled, per_config.weights, key, seed=per_config.seed
+            )
+            decisions.append(decision)
+            per_config = MergeConfig(
+                method=decision.method,
+                weights=per_config.weights,
+                normalize=per_config.normalize if decision.method != "linear" else True,
+                density=decision.density,
+                majority_sign_method=decision.majority_sign_method,
+                seed=per_config.seed,
+                lambda_=per_config.lambda_,
+                t=per_config.t,
+                epsilon=per_config.epsilon,
+                include=per_config.include,
+                exclude=per_config.exclude,
+                union=per_config.union,
+                dtype=per_config.dtype,
+                output_dtype=per_config.output_dtype,
+                per_key_rules=per_config.per_key_rules,
+                svd_rank=per_config.svd_rank,
+                auto_strength=per_config.auto_strength,
+                report=per_config.report,
+            )
+
+        needs_density = per_config.method in {
+            "ties", "dare_linear", "dare_ties", "della_linear", "della",
+        }
+        if per_config.density == -1.0 and needs_density:
+            per_config = MergeConfig(
+                method=per_config.method,
+                weights=per_config.weights,
+                normalize=per_config.normalize,
+                density=estimate_density(filled, seed=per_config.seed),
+                majority_sign_method=per_config.majority_sign_method,
+                seed=per_config.seed,
+                lambda_=per_config.lambda_,
+                t=per_config.t,
+                epsilon=per_config.epsilon,
+                include=per_config.include,
+                exclude=per_config.exclude,
+                union=per_config.union,
+                dtype=per_config.dtype,
+                output_dtype=per_config.output_dtype,
+                per_key_rules=per_config.per_key_rules,
+                svd_rank=per_config.svd_rank,
+                auto_strength=per_config.auto_strength,
+                report=per_config.report,
+            )
+
         merged_tensor = merge_tensor(
             filled,
             per_config,
         )
         merged[key] = merged_tensor.to(dtype=per_config.output_dtype)
+
+    if config.report and (decisions or auto_strength_info):
+        adapter_stats = []
+        for i, adapter in enumerate(adapters):
+            norms = []
+            for key in keys:
+                if key in adapter:
+                    norms.append(
+                        torch.linalg.vector_norm(
+                            adapter[key].to(dtype=config.dtype)
+                        ).item()
+                    )
+            adapter_stats.append({
+                "mean_l2": sum(norms) / max(1, len(norms)),
+                "key_count": len([k for k in keys if k in adapter]),
+            })
+        report_text = build_merge_report(decisions, adapter_stats, auto_strength_info)
+        print(report_text, file=sys.stderr)
+
     return merged
 
 
@@ -674,18 +992,104 @@ def apply_lora_to_base(
     strip_prefix: str,
     scale: float,
 ) -> Dict[str, torch.Tensor]:
-    bases = resolve_lora_bases(adapters, config.union)
-    bases = filter_keys(bases, config.include, config.exclude)
-    if not bases:
+    bases_list = resolve_lora_bases(adapters, config.union)
+    bases_list = filter_keys(bases_list, config.include, config.exclude)
+    if not bases_list:
         raise ValueError("no shared lora tensors across inputs")
-    pairs = build_lora_pairs(adapters, bases, config.dtype)
+    pairs = build_lora_pairs(adapters, bases_list, config.dtype)
+
+    weights = list(config.weights)
+    auto_strength_info: Optional[str] = None
+    if config.auto_strength:
+        all_keys: List[str] = []
+        for adapter in adapters:
+            all_keys.extend(adapter.keys())
+        unique_keys = sorted(set(all_keys))
+        weights, auto_strength_info = compute_auto_strengths(
+            adapters, config.weights, unique_keys, config.dtype
+        )
+
+    decisions: List[AdaptiveDecision] = []
     output = {k: v.clone().to(dtype=config.output_dtype) for k, v in base.items()}
-    for base_key in bases:
+    for base_key in bases_list:
         group = pairs[base_key]
         per_config = select_config_for_key(base_key, config)
+        if config.auto_strength:
+            per_config = MergeConfig(
+                method=per_config.method,
+                weights=weights,
+                normalize=per_config.normalize,
+                density=per_config.density,
+                majority_sign_method=per_config.majority_sign_method,
+                seed=per_config.seed,
+                lambda_=per_config.lambda_,
+                t=per_config.t,
+                epsilon=per_config.epsilon,
+                include=per_config.include,
+                exclude=per_config.exclude,
+                union=per_config.union,
+                dtype=per_config.dtype,
+                output_dtype=per_config.output_dtype,
+                per_key_rules=per_config.per_key_rules,
+                svd_rank=per_config.svd_rank,
+                auto_strength=per_config.auto_strength,
+                report=per_config.report,
+            )
         deltas = lora_deltas_from_pairs(group)
         if not deltas:
             continue
+
+        if per_config.method == "adaptive":
+            decision = adaptive_select_for_key(
+                deltas, per_config.weights, base_key, seed=per_config.seed
+            )
+            decisions.append(decision)
+            per_config = MergeConfig(
+                method=decision.method,
+                weights=per_config.weights,
+                normalize=per_config.normalize if decision.method != "linear" else True,
+                density=decision.density,
+                majority_sign_method=decision.majority_sign_method,
+                seed=per_config.seed,
+                lambda_=per_config.lambda_,
+                t=per_config.t,
+                epsilon=per_config.epsilon,
+                include=per_config.include,
+                exclude=per_config.exclude,
+                union=per_config.union,
+                dtype=per_config.dtype,
+                output_dtype=per_config.output_dtype,
+                per_key_rules=per_config.per_key_rules,
+                svd_rank=per_config.svd_rank,
+                auto_strength=per_config.auto_strength,
+                report=per_config.report,
+            )
+
+        needs_density = per_config.method in {
+            "ties", "dare_linear", "dare_ties", "della_linear", "della",
+        }
+        if per_config.density == -1.0 and needs_density:
+            per_config = MergeConfig(
+                method=per_config.method,
+                weights=per_config.weights,
+                normalize=per_config.normalize,
+                density=estimate_density(deltas, seed=per_config.seed),
+                majority_sign_method=per_config.majority_sign_method,
+                seed=per_config.seed,
+                lambda_=per_config.lambda_,
+                t=per_config.t,
+                epsilon=per_config.epsilon,
+                include=per_config.include,
+                exclude=per_config.exclude,
+                union=per_config.union,
+                dtype=per_config.dtype,
+                output_dtype=per_config.output_dtype,
+                per_key_rules=per_config.per_key_rules,
+                svd_rank=per_config.svd_rank,
+                auto_strength=per_config.auto_strength,
+                report=per_config.report,
+            )
+
         if per_config.method in {
             "cat",
             "svd",
@@ -712,6 +1116,11 @@ def apply_lora_to_base(
         output[mapped] = (
             output[mapped] + delta.to(dtype=per_config.output_dtype) * scale
         )
+
+    if config.report and (decisions or auto_strength_info):
+        report_text = build_merge_report(decisions, None, auto_strength_info)
+        print(report_text, file=sys.stderr)
+
     return output
 
 

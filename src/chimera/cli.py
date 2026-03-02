@@ -10,12 +10,18 @@ import torch
 from safetensors import safe_open
 
 from .core import (
+    AdaptiveDecision,
     KeyRule,
     MergeConfig,
+    adaptive_select_for_key,
     apply_lora_to_base,
+    build_merge_report,
     check_adapter,
+    compute_auto_strengths,
     conflict_diagnostics,
     convert_state_dict,
+    estimate_density,
+    extract_block_name,
     extract_lora_from_models,
     inspect_adapter,
     merge_loras_generic,
@@ -28,6 +34,7 @@ from .core import (
     parse_weights_list,
     preset_transform,
     rank_sweep,
+    sample_conflict_ratio,
 )
 from .io import load_state_dict_with_metadata, merge_metadata, save_state_dict
 
@@ -44,7 +51,11 @@ def merge_config_from_args(args: argparse.Namespace, inputs: List[str]) -> Merge
     normalize = bool(config_data.get("normalize", False)) or getattr(
         args, "normalize", False
     )
-    density = float(config_data.get("density", getattr(args, "density", 0.2)))
+    density_raw = config_data.get("density", getattr(args, "density", "0.2"))
+    if str(density_raw).lower() == "auto":
+        density = -1.0
+    else:
+        density = float(density_raw)
     majority_sign_method = str(
         config_data.get(
             "majority_sign_method", getattr(args, "majority_sign_method", "total")
@@ -110,6 +121,12 @@ def merge_config_from_args(args: argparse.Namespace, inputs: List[str]) -> Merge
     svd_rank = config_data.get("svd_rank", getattr(args, "svd_rank", None))
     if svd_rank is not None:
         svd_rank = int(svd_rank)
+    auto_strength = bool(config_data.get("auto_strength", False)) or getattr(
+        args, "auto_strength", False
+    )
+    report = bool(config_data.get("report", False)) or getattr(
+        args, "report", False
+    )
     return MergeConfig(
         method=str(method),
         weights=base_weights,
@@ -127,6 +144,8 @@ def merge_config_from_args(args: argparse.Namespace, inputs: List[str]) -> Merge
         output_dtype=output_dtype,
         per_key_rules=rules,
         svd_rank=svd_rank,
+        auto_strength=auto_strength,
+        report=report,
     )
 
 
@@ -302,11 +321,12 @@ def build_parser() -> argparse.ArgumentParser:
             "dare_ties_svd",
             "magnitude_prune",
             "magnitude_prune_svd",
+            "adaptive",
         ],
     )
     merge_parser.add_argument("--weights")
     merge_parser.add_argument("--normalize", action="store_true")
-    merge_parser.add_argument("--density", type=float, default=0.2)
+    merge_parser.add_argument("--density", default="0.2")
     merge_parser.add_argument(
         "--majority-sign-method", default="total", choices=["total", "frequency"]
     )
@@ -323,6 +343,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     merge_parser.add_argument("--svd-rank", type=int)
     merge_parser.add_argument("--list-keys", action="store_true")
+    merge_parser.add_argument("--auto-strength", action="store_true")
+    merge_parser.add_argument("--report", action="store_true")
     apply_parser = subparsers.add_parser("apply")
     apply_parser.add_argument("inputs", nargs="+")
     apply_parser.add_argument("--base", required=True)
@@ -350,9 +372,10 @@ def build_parser() -> argparse.ArgumentParser:
             "dare_ties_svd",
             "magnitude_prune",
             "magnitude_prune_svd",
+            "adaptive",
         ],
     )
-    apply_parser.add_argument("--density", type=float, default=0.2)
+    apply_parser.add_argument("--density", default="0.2")
     apply_parser.add_argument(
         "--majority-sign-method", default="total", choices=["total", "frequency"]
     )
@@ -371,6 +394,8 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parser.add_argument("--add-prefix", default="")
     apply_parser.add_argument("--strip-prefix", default="")
     apply_parser.add_argument("--scale", type=float, default=1.0)
+    apply_parser.add_argument("--auto-strength", action="store_true")
+    apply_parser.add_argument("--report", action="store_true")
     extract_parser = subparsers.add_parser("extract")
     extract_parser.add_argument("--base", required=True)
     extract_parser.add_argument("--tuned", required=True)
@@ -431,7 +456,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         adapters = [item[0] for item in loaded]
         metas = tuple(item[1] for item in loaded)
         config = merge_config_from_args(args, args.inputs)
-        lora_methods = {
+        lora_only_methods = {
             "cat",
             "svd",
             "ties_svd",
@@ -440,7 +465,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "magnitude_prune",
             "magnitude_prune_svd",
         }
-        if config.method in lora_methods:
+        if config.method in lora_only_methods:
             merged = merge_loras_lora(adapters, config, args.list_keys)
         else:
             merged = merge_loras_generic(adapters, config, args.list_keys)
