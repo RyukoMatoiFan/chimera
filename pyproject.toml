@@ -9,7 +9,7 @@ description = "Chimera toolkit"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"
-dependencies = ["torch", "safetensors"]
+dependencies = ["torch", "safetensors", "numpy"]
 authors = [{name = "Chimera Contributors"}]
 keywords = ["lora", "merge", "adapter", "safetensors", "pytorch"]
 classifiers = [
