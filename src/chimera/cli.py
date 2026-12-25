@@ -1,31 +1,23 @@
 import argparse
 import importlib
 import json
-import re
 import sys
+from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-import time
 import torch
-from safetensors import safe_open
 
 from .core import (
-    AdaptiveDecision,
+    DTYPES,
     KeyRule,
     MergeConfig,
-    adaptive_select_for_key,
     apply_lora_to_base,
-    build_merge_report,
     check_adapter,
-    compute_auto_strengths,
     conflict_diagnostics,
     convert_state_dict,
-    estimate_density,
-    extract_block_name,
     extract_lora_from_models,
     inspect_adapter,
     merge_loras_generic,
-    merge_loras_lora,
     merge_search,
     parse_dtype,
     parse_regex_list,
@@ -34,9 +26,12 @@ from .core import (
     parse_weights_list,
     preset_transform,
     rank_sweep,
-    sample_conflict_ratio,
 )
-from .io import load_state_dict_with_metadata, merge_metadata, save_state_dict
+from .io import load_state_dict_with_metadata, merge_metadata, open_state, save_state_dict
+
+
+def parse_density(value):
+    return -1.0 if str(value).strip().lower() == "auto" else float(value)
 
 
 def merge_config_from_args(args: argparse.Namespace, inputs: List[str]) -> MergeConfig:
@@ -51,11 +46,7 @@ def merge_config_from_args(args: argparse.Namespace, inputs: List[str]) -> Merge
     normalize = bool(config_data.get("normalize", False)) or getattr(
         args, "normalize", False
     )
-    density_raw = config_data.get("density", getattr(args, "density", "0.2"))
-    if str(density_raw).lower() == "auto":
-        density = -1.0
-    else:
-        density = float(density_raw)
+    density = parse_density(config_data.get("density", getattr(args, "density", "0.2")))
     majority_sign_method = str(
         config_data.get(
             "majority_sign_method", getattr(args, "majority_sign_method", "total")
@@ -93,7 +84,7 @@ def merge_config_from_args(args: argparse.Namespace, inputs: List[str]) -> Merge
                     None if normalize_override is None else bool(normalize_override)
                 ),
                 method=item.get("method"),
-                density=item.get("density"),
+                density=parse_density(item["density"]) if item.get("density") is not None else None,
                 majority_sign_method=item.get("majority_sign_method"),
                 svd_rank=item.get("svd_rank"),
                 t=item.get("t"),
@@ -146,6 +137,7 @@ def merge_config_from_args(args: argparse.Namespace, inputs: List[str]) -> Merge
         svd_rank=svd_rank,
         auto_strength=auto_strength,
         report=report,
+        space=getattr(args, "space", None) or config_data.get("space", "auto"),
     )
 
 
@@ -191,24 +183,6 @@ def parse_float_list(text: str) -> List[float]:
     return values
 
 
-def lora_key_parts(key: str) -> Optional[tuple[str, str]]:
-    suffixes = [
-        (".lora_A.weight", "A"),
-        (".lora_B.weight", "B"),
-        ("lora_A.weight", "A"),
-        ("lora_B.weight", "B"),
-        (".lora_a", "A"),
-        (".lora_b", "B"),
-        ("lora_a", "A"),
-        ("lora_b", "B"),
-    ]
-    for suffix, kind in suffixes:
-        if key.endswith(suffix):
-            base = key[: -len(suffix)].rstrip(".")
-            return base, kind
-    return None
-
-
 def inspect_safetensors(
     path: str,
     top_n: int,
@@ -217,80 +191,54 @@ def inspect_safetensors(
     fast: bool,
     timeout_s: Optional[float],
 ) -> Dict[str, object]:
-    start = time.time()
-    with safe_open(path, framework="pt", device="cpu") as handle:
-        keys = list(handle.keys())
-        keys_filtered = keys
-        if include:
-            keys_filtered = [
-                k for k in keys_filtered if any(re.search(p, k) for p in include)
-            ]
-        if exclude:
-            keys_filtered = [
-                k for k in keys_filtered if not any(re.search(p, k) for p in exclude)
-            ]
-        key_count = len(keys_filtered)
-        key_set = set(keys)
-        bases_map: Dict[str, Dict[str, str]] = {}
-        for key in keys:
-            parts = lora_key_parts(key)
-            if parts is None:
-                continue
-            base, kind = parts
-            entry = bases_map.setdefault(base, {})
-            entry[kind] = key
-        bases = sorted(bases_map.keys())
-        if include:
-            bases = [b for b in bases if any(re.search(p, b) for p in include)]
-        if exclude:
-            bases = [b for b in bases if not any(re.search(p, b) for p in exclude)]
-        modules = []
-        norms = []
-        for base in bases:
-            if timeout_s is not None and (time.time() - start) > timeout_s:
-                break
-            entry = bases_map.get(base, {})
-            if "A" not in entry or "B" not in entry:
-                continue
-            a = handle.get_tensor(entry["A"])
-            b = handle.get_tensor(entry["B"])
-            rank = a.shape[0] if a.ndim == 2 else None
-            dtype = str(a.dtype)
-            alpha_present = any(
-                candidate in key_set
-                for candidate in [
-                    f"{base}.alpha",
-                    f"{base}.lora_alpha",
-                    f"{base}alpha",
-                    f"{base}lora_alpha",
-                ]
-            )
-            sparsity = None
-            if not fast and a.numel() > 0 and b.numel() > 0:
-                zeros = (a == 0).sum().item() + (b == 0).sum().item()
-                sparsity = zeros / float(a.numel() + b.numel())
-                delta = b @ a
-                norm = torch.linalg.vector_norm(delta).item()
-                norms.append((base, norm))
-            modules.append(
-                {
-                    "module": base,
-                    "rank": rank,
-                    "dtype": dtype,
-                    "alpha_present": alpha_present,
-                    "sparsity": sparsity,
-                }
-            )
-        norms.sort(key=lambda item: item[1], reverse=True)
-        return {
-            "key_count": key_count,
-            "lora_module_count": len(modules),
-            "modules": modules,
-            "top_norm_layers": [
-                {"module": name, "norm": value} for name, value in norms[:top_n]
-            ],
-            "timed_out": (timeout_s is not None and (time.time() - start) > timeout_s),
-        }
+    with open_state(path) as (state, _):
+        return inspect_adapter(state, top_n, include, exclude, fast, timeout_s)
+
+
+def print_report(args, report):
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    elif args.command == "inspect":
+        print(f"{report['key_count']} keys, {report['lora_module_count']} LoRA modules")
+        for item in report["modules"]:
+            print(item["module"], item.get("error") or
+                  f"rank={item['rank']} {item['dtype']} alpha={item['alpha_present']} sparsity={item['sparsity']}")
+        for item in report["top_norm_layers"]:
+            print(f"{item['module']} norm={item['norm']:.6g}")
+        if report["timed_out"]:
+            print("Inspection timed out")
+    elif args.command == "rank-sweep":
+        for rank, result in report.items():
+            print(f"Rank {rank} mean relative error {result['mean_error']:.6g}")
+            for name, error in result["per_module"].items():
+                print(f"  {name} {error:.6g}")
+    else:
+        print("Module  Inputs  Cosine  Sign conflict")
+        for name, pairs in report.items():
+            for pair in pairs:
+                print(f"{name}  {pair['i']}/{pair['j']}  {pair['cosine']:.5f}  {pair['sign_conflict']:.2%}")
+
+
+METHODS = [
+    "linear",
+    "task_arithmetic",
+    "ties",
+    "dare_linear",
+    "dare_ties",
+    "della_linear",
+    "della",
+    "slerp",
+    "nuslerp",
+    "multislerp",
+    "cat",
+    "svd",
+    "ties_svd",
+    "dare_linear_svd",
+    "dare_ties_svd",
+    "magnitude_prune",
+    "magnitude_prune_svd",
+    "adaptive",
+]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -300,29 +248,11 @@ def build_parser() -> argparse.ArgumentParser:
     merge_parser.add_argument("inputs", nargs="+")
     merge_parser.add_argument("--output", required=True)
     merge_parser.add_argument("--config")
+    merge_parser.add_argument("--space", choices=["auto", "delta", "factor"])
     merge_parser.add_argument(
         "--method",
         default=None,
-        choices=[
-            "linear",
-            "task_arithmetic",
-            "ties",
-            "dare_linear",
-            "dare_ties",
-            "della_linear",
-            "della",
-            "slerp",
-            "nuslerp",
-            "multislerp",
-            "cat",
-            "svd",
-            "ties_svd",
-            "dare_linear_svd",
-            "dare_ties_svd",
-            "magnitude_prune",
-            "magnitude_prune_svd",
-            "adaptive",
-        ],
+        choices=METHODS,
     )
     merge_parser.add_argument("--weights")
     merge_parser.add_argument("--normalize", action="store_true")
@@ -337,9 +267,9 @@ def build_parser() -> argparse.ArgumentParser:
     merge_parser.add_argument("--include")
     merge_parser.add_argument("--exclude")
     merge_parser.add_argument("--union", action="store_true")
-    merge_parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"])
+    merge_parser.add_argument("--dtype", choices=DTYPES)
     merge_parser.add_argument(
-        "--output-dtype", choices=["float16", "bfloat16", "float32"]
+        "--output-dtype", choices=DTYPES
     )
     merge_parser.add_argument("--svd-rank", type=int)
     merge_parser.add_argument("--list-keys", action="store_true")
@@ -349,31 +279,15 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parser.add_argument("inputs", nargs="+")
     apply_parser.add_argument("--base", required=True)
     apply_parser.add_argument("--output", required=True)
+    apply_parser.add_argument("--config")
+    apply_parser.add_argument("--svd-rank", type=int)
+    apply_parser.add_argument("--space", choices=["auto", "delta"])
     apply_parser.add_argument("--weights")
     apply_parser.add_argument("--normalize", action="store_true")
     apply_parser.add_argument(
         "--method",
         default=None,
-        choices=[
-            "linear",
-            "task_arithmetic",
-            "ties",
-            "dare_linear",
-            "dare_ties",
-            "della_linear",
-            "della",
-            "slerp",
-            "nuslerp",
-            "multislerp",
-            "cat",
-            "svd",
-            "ties_svd",
-            "dare_linear_svd",
-            "dare_ties_svd",
-            "magnitude_prune",
-            "magnitude_prune_svd",
-            "adaptive",
-        ],
+        choices=METHODS,
     )
     apply_parser.add_argument("--density", default="0.2")
     apply_parser.add_argument(
@@ -386,9 +300,9 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parser.add_argument("--include")
     apply_parser.add_argument("--exclude")
     apply_parser.add_argument("--union", action="store_true")
-    apply_parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"])
+    apply_parser.add_argument("--dtype", choices=DTYPES)
     apply_parser.add_argument(
-        "--output-dtype", choices=["float16", "bfloat16", "float32"]
+        "--output-dtype", choices=DTYPES
     )
     apply_parser.add_argument("--base-replace", action="append")
     apply_parser.add_argument("--add-prefix", default="")
@@ -403,9 +317,9 @@ def build_parser() -> argparse.ArgumentParser:
     extract_parser.add_argument("--svd-rank", type=int)
     extract_parser.add_argument("--include")
     extract_parser.add_argument("--exclude")
-    extract_parser.add_argument("--dtype", choices=["float16", "bfloat16", "float32"])
+    extract_parser.add_argument("--dtype", choices=DTYPES)
     extract_parser.add_argument(
-        "--output-dtype", choices=["float16", "bfloat16", "float32"]
+        "--output-dtype", choices=DTYPES
     )
     extract_parser.add_argument("--prefix", default="")
     convert_parser = subparsers.add_parser("convert")
@@ -456,48 +370,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         adapters = [item[0] for item in loaded]
         metas = tuple(item[1] for item in loaded)
         config = merge_config_from_args(args, args.inputs)
-        lora_only_methods = {
-            "cat",
-            "svd",
-            "ties_svd",
-            "dare_linear_svd",
-            "dare_ties_svd",
-            "magnitude_prune",
-            "magnitude_prune_svd",
-        }
-        if config.method in lora_only_methods:
-            merged = merge_loras_lora(adapters, config, args.list_keys)
-        else:
-            merged = merge_loras_generic(adapters, config, args.list_keys)
+        merged = merge_loras_generic(adapters, config, args.list_keys)
+        if not args.list_keys and not merged:
+            print("No supported tensors to merge", file=sys.stderr)
+            return 1
         if not args.list_keys:
             metadata = merge_metadata(metas)
             metadata["chimera.method"] = config.method
             save_state_dict(args.output, merged, metadata=metadata)
         return 0
     if args.command == "apply":
+        if Path(args.base).resolve() == Path(args.output).resolve():
+            parser.error("apply requires an output path distinct from the base")
         loaded = [load_state_dict_with_metadata(p) for p in args.inputs]
         adapters = [item[0] for item in loaded]
-        base, base_meta = load_state_dict_with_metadata(args.base)
         config = merge_config_from_args(args, args.inputs)
         base_replace = parse_replace_list(args.base_replace)
-        output = apply_lora_to_base(
-            base,
-            adapters,
-            config,
-            base_replace,
-            args.add_prefix,
-            args.strip_prefix,
-            args.scale,
-        )
+        with open_state(args.base) as (base, base_meta):
+            output = apply_lora_to_base(
+                base, adapters, config, base_replace, args.add_prefix, args.strip_prefix, args.scale
+            )
         metadata = dict(base_meta)
         metadata["chimera.method"] = config.method
         save_state_dict(args.output, output, metadata=metadata)
         return 0
     if args.command == "extract":
-        base, base_meta = load_state_dict_with_metadata(args.base)
-        tuned, tuned_meta = load_state_dict_with_metadata(args.tuned)
         config = merge_config_from_args(args, [args.base, args.tuned])
-        output = extract_lora_from_models(base, tuned, config, args.prefix)
+        with open_state(args.base) as (base, base_meta), open_state(args.tuned) as (tuned, tuned_meta):
+            output = extract_lora_from_models(base, tuned, config, args.prefix)
         metadata = merge_metadata((base_meta, tuned_meta))
         metadata["chimera.method"] = "extract"
         save_state_dict(args.output, output, metadata=metadata)
@@ -530,6 +430,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             transpose_patterns,
             args.rename_lora,
         )
+        if args.preset == "kohya":
+            for key, tensor in list(output.items()):
+                if key.endswith(".lora_down.weight"):
+                    alpha = key.removesuffix(".lora_down.weight") + ".alpha"
+                    output.setdefault(alpha, torch.tensor(float(tensor.shape[0])))
         meta["chimera.convert"] = args.preset or "custom"
         save_state_dict(args.output, output, metadata=meta)
         return 0
@@ -548,10 +453,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             state, _ = load_state_dict_with_metadata(args.input)
             report = inspect_adapter(state, args.top_n, include, exclude)
-        if args.format == "json":
-            print(json.dumps(report, indent=2))
-        else:
-            print(json.dumps(report, indent=2))
+        print_report(args, report)
         return 0
     if args.command == "check":
         loaded = [load_state_dict_with_metadata(p) for p in args.inputs]
@@ -572,10 +474,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             parse_regex_list(args.include),
             parse_regex_list(args.exclude),
         )
-        if args.format == "json":
-            print(json.dumps(report, indent=2))
-        else:
-            print(json.dumps(report, indent=2))
+        print_report(args, report)
         return 0
     if args.command == "conflicts":
         loaded = [load_state_dict_with_metadata(p) for p in args.inputs]
@@ -585,10 +484,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             parse_regex_list(args.include),
             parse_regex_list(args.exclude),
         )
-        if args.format == "json":
-            print(json.dumps(report, indent=2))
-        else:
-            print(json.dumps(report, indent=2))
+        print_report(args, report)
         return 0
     if args.command == "search":
         loaded = [load_state_dict_with_metadata(p) for p in args.inputs]

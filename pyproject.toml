@@ -9,7 +9,7 @@ description = "Chimera toolkit"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"
-dependencies = ["torch", "safetensors", "numpy", "packaging"]
+dependencies = ["torch", "safetensors"]
 authors = [{name = "Chimera Contributors"}]
 keywords = ["lora", "merge", "adapter", "safetensors", "pytorch"]
 classifiers = [
@@ -29,3 +29,7 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

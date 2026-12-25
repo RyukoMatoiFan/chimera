@@ -1,10 +1,31 @@
 import json
+import queue
+import threading
 import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
 from tkinter.scrolledtext import ScrolledText
+
+
+from .cli import METHODS
+from .core import DTYPES, parse_regex_list
+
+
+def run_worker(cmd, events):
+    code = -1
+    try:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, encoding="utf-8", errors="replace") as process:
+            events.put(("started", process))
+            for line in process.stdout:
+                events.put(("line", line.rstrip("\r\n")))
+            code = process.wait()
+    except OSError as exc:
+        events.put(("line", str(exc)))
+    finally:
+        events.put(("done", code))
 
 
 class InputListFrame(ttk.Frame):
@@ -60,7 +81,18 @@ class ToolkitGUI(tk.Tk):
         self.inspect_tab = self._build_inspect_tab(notebook)
         self.check_tab = self._build_check_tab(notebook)
         self.search_tab = self._build_search_tab(notebook)
-        self.log = ScrolledText(self, height=12)
+        self._diagnostics(notebook)
+        self.events = queue.Queue()
+        self.process = None
+        self.busy = False
+        self.cancelled = False
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.run_buttons = [button for tab in notebook.winfo_children()
+                            for row in tab.winfo_children() for button in row.winfo_children()
+                            if isinstance(button, ttk.Button) and button.cget("text") == "Run"]
+        self.cancel = ttk.Button(self, text="Cancel", command=self._cancel, state="disabled")
+        self.cancel.pack(anchor="e", padx=8)
+        self.log = ScrolledText(self, height=9)
         self.log.pack(fill=tk.BOTH, expand=False, padx=8, pady=6)
 
     def _log(self, text: str) -> None:
@@ -68,30 +100,106 @@ class ToolkitGUI(tk.Tk):
         self.log.see(tk.END)
 
     def _run(self, cmd: list[str]) -> None:
+        if self.busy:
+            return
+        self.busy, self.cancelled = True, False
+        for button in self.run_buttons:
+            button.configure(state="disabled")
+        self.cancel.configure(state="normal")
         self._log(" ".join(cmd))
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                cwd=str(self.repo_root),
-            )
-            if result.stdout:
-                self._log(result.stdout.strip())
-            if result.stderr:
-                self._log(result.stderr.strip())
-            if result.returncode != 0:
-                messagebox.showerror(
-                    "Error", f"Command failed with code {result.returncode}"
-                )
-        except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+        threading.Thread(target=run_worker, args=(cmd, self.events), daemon=True).start()
+        self.after(40, self._poll)
+
+    def _poll(self):
+        for _ in range(100):
+            try:
+                kind, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "started":
+                self.process = value
+                if self.cancelled:
+                    self._cancel()
+            elif kind == "line":
+                self._log(value)
+            else:
+                self.process, self.busy = None, False
+                self.cancel.configure(state="disabled")
+                for button in self.run_buttons:
+                    button.configure(state="normal")
+                self._log("Cancelled" if self.cancelled else f"Exit code {value}")
+                return
+        self.after(40, self._poll)
+
+    def _cancel(self):
+        self.cancelled = True
+        if self.process and self.process.poll() is None:
+            self.process.kill()
+
+    def _close(self):
+        if self.busy:
+            self._cancel()
+            self.after(100, self._close)
+        else:
+            self.destroy()
+
+    def _diagnostics(self, notebook):
+        tab = ttk.Frame(notebook)
+        notebook.add(tab, text="Rank sweep")
+        path, ranks = tk.StringVar(), tk.StringVar(value="4,8,16")
+        self._path_row(tab, "Adapter", path, self._browse_open)
+        row = ttk.Frame(tab)
+        row.pack(fill=tk.X)
+        ttk.Label(row, text="Ranks").pack(side=tk.LEFT)
+        ttk.Entry(row, textvariable=ranks).pack(side=tk.LEFT)
+        ttk.Button(row, text="Run", command=lambda: self._run([
+            *self._cli_prefix(), "rank-sweep", "--input", path.get(),
+            "--ranks", ranks.get(), "--format", "text"])).pack(side=tk.LEFT)
+        tab = ttk.Frame(notebook)
+        notebook.add(tab, text="Conflicts")
+        inputs = InputListFrame(tab, "Adapters")
+        inputs.pack(fill=tk.X)
+        row = ttk.Frame(tab)
+        row.pack()
+        ttk.Button(row, text="Run", command=lambda: self._run([
+            *self._cli_prefix(), "conflicts", *inputs.values(), "--format", "text"])).pack()
+
+    def _advanced(self, options, apply):
+        spaces = ("auto", "delta") if apply else ("auto", "factor", "delta")
+        choices = {"space": spaces, "majority-sign-method": ("total", "frequency")}
+        fields = {}
+        names = ["space", "lambda", "t", "epsilon", "seed", "majority-sign-method", "config"]
+        if apply:
+            names.append("svd-rank")
+        for i, name in enumerate(names):
+            fields[name] = var = tk.StringVar()
+            ttk.Label(options, text=name.capitalize()).grid(row=i, column=2, sticky="w")
+            if name in choices:
+                widget = ttk.Combobox(options, textvariable=var, values=("", *choices[name]), state="readonly")
+            else:
+                widget = ttk.Entry(options, textvariable=var)
+            widget.grid(row=i, column=3, sticky="ew", padx=6)
+        options.columnconfigure(3, weight=1)
+        for col, name in enumerate(("auto-strength", "report"), 2):
+            fields[name] = tk.BooleanVar()
+            ttk.Checkbutton(options, text=name.capitalize(), variable=fields[name]).grid(row=8, column=col)
+        return fields
+
+    @staticmethod
+    def _advanced_args(fields):
+        args = []
+        for name, var in fields.items():
+            value = var.get()
+            if value:
+                args.append("--" + name)
+                if value is not True:
+                    args.append(value)
+        return args
 
     def _cli_prefix(self) -> list[str]:
         if self.cli_script.exists():
-            return [sys.executable, str(self.cli_script)]
-        return [sys.executable, "-m", "chimera.cli"]
+            return [sys.executable, "-u", "-X", "utf8", str(self.cli_script)]
+        return [sys.executable, "-u", "-X", "utf8", "-m", "chimera.cli"]
 
     def _append_arg(self, cmd: list[str], flag: str, value: str) -> None:
         if value:
@@ -102,7 +210,7 @@ class ToolkitGUI(tk.Tk):
         notebook.add(tab, text="Merge")
         inputs = InputListFrame(tab, "Inputs")
         inputs.pack(fill=tk.BOTH, expand=False, padx=8, pady=6)
-        method_var = tk.StringVar(value="linear")
+        method_var = tk.StringVar()
         weights_var = tk.StringVar(value="")
         density_var = tk.StringVar(value="0.2")
         svd_rank_var = tk.StringVar(value="")
@@ -119,25 +227,7 @@ class ToolkitGUI(tk.Tk):
         ttk.Combobox(
             options,
             textvariable=method_var,
-            values=[
-                "linear",
-                "task_arithmetic",
-                "ties",
-                "dare_linear",
-                "dare_ties",
-                "della_linear",
-                "della",
-                "slerp",
-                "nuslerp",
-                "multislerp",
-                "cat",
-                "svd",
-                "ties_svd",
-                "dare_linear_svd",
-                "dare_ties_svd",
-                "magnitude_prune",
-                "magnitude_prune_svd",
-            ],
+            values=["", *METHODS],
             state="readonly",
         ).grid(row=0, column=1, sticky="ew", padx=6)
         ttk.Label(options, text="Weights").grid(row=1, column=0, sticky="w")
@@ -164,14 +254,14 @@ class ToolkitGUI(tk.Tk):
         ttk.Combobox(
             options,
             textvariable=dtype_var,
-            values=["", "float16", "bfloat16", "float32"],
+            values=["", *DTYPES],
             state="readonly",
         ).grid(row=6, column=1, sticky="ew", padx=6)
         ttk.Label(options, text="Output Dtype").grid(row=7, column=0, sticky="w")
         ttk.Combobox(
             options,
             textvariable=output_dtype_var,
-            values=["", "float16", "bfloat16", "float32"],
+            values=["", *DTYPES],
             state="readonly",
         ).grid(row=7, column=1, sticky="ew", padx=6)
         ttk.Checkbutton(options, text="Normalize", variable=normalize_var).grid(
@@ -180,6 +270,7 @@ class ToolkitGUI(tk.Tk):
         ttk.Checkbutton(options, text="Union", variable=union_var).grid(
             row=8, column=1, sticky="w"
         )
+        self.merge_fields = self._advanced(options, apply=False)
         options.columnconfigure(1, weight=1)
         output_frame = ttk.Frame(tab)
         output_frame.pack(fill=tk.X, padx=8, pady=6)
@@ -253,7 +344,7 @@ class ToolkitGUI(tk.Tk):
         inputs.pack(fill=tk.BOTH, expand=False, padx=8, pady=6)
         base_var = tk.StringVar(value="")
         output_var = tk.StringVar(value="")
-        method_var = tk.StringVar(value="linear")
+        method_var = tk.StringVar()
         weights_var = tk.StringVar(value="")
         density_var = tk.StringVar(value="0.2")
         include_var = tk.StringVar(value="")
@@ -271,25 +362,7 @@ class ToolkitGUI(tk.Tk):
         ttk.Combobox(
             options,
             textvariable=method_var,
-            values=[
-                "linear",
-                "task_arithmetic",
-                "ties",
-                "dare_linear",
-                "dare_ties",
-                "della_linear",
-                "della",
-                "slerp",
-                "nuslerp",
-                "multislerp",
-                "cat",
-                "svd",
-                "ties_svd",
-                "dare_linear_svd",
-                "dare_ties_svd",
-                "magnitude_prune",
-                "magnitude_prune_svd",
-            ],
+            values=["", *METHODS],
             state="readonly",
         ).grid(row=0, column=1, sticky="ew", padx=6)
         ttk.Label(options, text="Weights").grid(row=1, column=0, sticky="w")
@@ -316,14 +389,14 @@ class ToolkitGUI(tk.Tk):
         ttk.Combobox(
             options,
             textvariable=dtype_var,
-            values=["", "float16", "bfloat16", "float32"],
+            values=["", *DTYPES],
             state="readonly",
         ).grid(row=6, column=1, sticky="ew", padx=6)
         ttk.Label(options, text="Output Dtype").grid(row=7, column=0, sticky="w")
         ttk.Combobox(
             options,
             textvariable=output_dtype_var,
-            values=["", "float16", "bfloat16", "float32"],
+            values=["", *DTYPES],
             state="readonly",
         ).grid(row=7, column=1, sticky="ew", padx=6)
         ttk.Checkbutton(options, text="Normalize", variable=normalize_var).grid(
@@ -332,6 +405,7 @@ class ToolkitGUI(tk.Tk):
         ttk.Checkbutton(options, text="Union", variable=union_var).grid(
             row=8, column=1, sticky="w"
         )
+        self.apply_fields = self._advanced(options, apply=True)
         options.columnconfigure(1, weight=1)
         actions = ttk.Frame(tab)
         actions.pack(fill=tk.X, padx=8, pady=6)
@@ -603,7 +677,8 @@ class ToolkitGUI(tk.Tk):
         union_var: tk.BooleanVar,
     ) -> list[str]:
         cmd = [*self._cli_prefix(), "merge", *inputs.values()]
-        cmd.extend(["--output", output_var.get(), "--method", method_var.get()])
+        cmd.extend(["--output", output_var.get()])
+        self._append_arg(cmd, "--method", method_var.get())
         self._append_arg(cmd, "--weights", weights_var.get())
         self._append_arg(cmd, "--density", density_var.get())
         self._append_arg(cmd, "--svd-rank", svd_rank_var.get())
@@ -615,6 +690,7 @@ class ToolkitGUI(tk.Tk):
             cmd.append("--normalize")
         if union_var.get():
             cmd.append("--union")
+        cmd.extend(self._advanced_args(self.merge_fields))
         return cmd
 
     def _apply_cmd(
@@ -635,7 +711,7 @@ class ToolkitGUI(tk.Tk):
     ) -> list[str]:
         cmd = [*self._cli_prefix(), "apply", *inputs.values()]
         cmd.extend(["--base", base_var.get(), "--output", output_var.get()])
-        cmd.extend(["--method", method_var.get()])
+        self._append_arg(cmd, "--method", method_var.get())
         self._append_arg(cmd, "--weights", weights_var.get())
         self._append_arg(cmd, "--density", density_var.get())
         self._append_arg(cmd, "--include", include_var.get())
@@ -647,6 +723,7 @@ class ToolkitGUI(tk.Tk):
             cmd.append("--normalize")
         if union_var.get():
             cmd.append("--union")
+        cmd.extend(self._advanced_args(self.apply_fields))
         return cmd
 
     def _extract_cmd(
@@ -808,17 +885,22 @@ class ToolkitGUI(tk.Tk):
         if not path:
             return
         data = {
-            "method": method_var.get(),
+            "method": method_var.get() or "linear",
             "weights": [float(w) for w in weights_var.get().split(",") if w.strip()],
-            "density": float(density_var.get() or 0.2),
+            "density": "auto" if density_var.get().strip().lower() == "auto" else float(density_var.get() or 0.2),
             "svd_rank": int(svd_rank_var.get()) if svd_rank_var.get() else None,
-            "include": include_var.get().split(",") if include_var.get() else [],
-            "exclude": exclude_var.get().split(",") if exclude_var.get() else [],
+            "include": parse_regex_list(include_var.get()),
+            "exclude": parse_regex_list(exclude_var.get()),
             "dtype": dtype_var.get() or None,
             "output_dtype": output_dtype_var.get() or None,
             "normalize": normalize_var.get(),
             "union": union_var.get(),
         }
+        if not data["weights"]:
+            del data["weights"]
+        for key, var in getattr(self, "merge_fields", {}).items():
+            if key != "config" and var.get() != "":
+                data[key.replace("-", "_")] = var.get()
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2)
 
@@ -843,6 +925,11 @@ class ToolkitGUI(tk.Tk):
             return
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
+        for name, var in self.merge_fields.items():
+            if name == "config":
+                var.set(path if "per_key_rules" in data or "per_key_weights" in data else "")
+            else:
+                var.set(data.get(name.replace("-", "_"), False if isinstance(var, tk.BooleanVar) else ""))
         method_var.set(data.get("method", method_var.get()))
         weights = data.get("weights", [])
         weights_var.set(",".join(str(w) for w in weights))

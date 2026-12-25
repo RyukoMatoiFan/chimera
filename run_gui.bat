@@ -1,9 +1,18 @@
 @echo off
 setlocal
-if not exist "venv\Scripts\activate.bat" (
-    py -3 -m venv venv
+chcp 65001 >nul
+set PYTHONUTF8=1
+cd /d "%~dp0" || goto error
+if not exist ".venv\Scripts\python.exe" (
+    py -3 -m venv .venv || goto error
 )
-call "venv\Scripts\activate.bat"
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python chimera_gui.py
+set "PYTHON=.venv\Scripts\python.exe"
+"%PYTHON%" -c "import chimera" 2>nul || (
+    "%PYTHON%" -m pip install -e . || goto error
+)
+"%PYTHON%" chimera_gui.py || goto error
+exit /b 0
+
+:error
+pause
+exit /b 1

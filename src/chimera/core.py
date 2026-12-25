@@ -1,7 +1,12 @@
 import math
 import re
 import sys
-from dataclasses import dataclass, field
+import time
+import warnings
+from itertools import product
+
+from .io import open_state
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -41,6 +46,7 @@ class MergeConfig:
     svd_rank: Optional[int]
     auto_strength: bool = False
     report: bool = False
+    space: str = "auto"
 
 
 def parse_weights(text: str, count: int) -> List[float]:
@@ -83,17 +89,14 @@ def parse_replace_list(values: Optional[Sequence[str]]) -> List[Tuple[str, str]]
     return pairs
 
 
+DTYPES = ("float16", "bfloat16", "float32", "float8_e4m3fn", "float8_e5m2")
+
+
 def parse_dtype(name: Optional[str]) -> torch.dtype:
-    if not name:
-        return torch.float32
-    key = name.lower()
-    if key == "float16":
-        return torch.float16
-    if key == "bfloat16":
-        return torch.bfloat16
-    if key == "float32":
-        return torch.float32
-    raise ValueError("unsupported dtype")
+    key = (name or "float32").lower()
+    if key not in DTYPES or not hasattr(torch, key):
+        raise ValueError(f"unsupported dtype: {key}")
+    return getattr(torch, key)
 
 
 def normalize_weights(weights: List[float], normalize: bool) -> List[float]:
@@ -153,6 +156,7 @@ def ties_merge(
     normalize: bool,
     density: float,
     majority_sign_method: str,
+    lambda_: float = 1.0,
 ) -> torch.Tensor:
     ws = normalize_weights(weights, normalize)
     weighted = [t * w for t, w in zip(tensors, ws)]
@@ -163,7 +167,7 @@ def ties_merge(
     masked = stacked * sign_mask
     denom = sign_mask.sum(dim=0)
     denom = torch.where(denom == 0, torch.ones_like(denom), denom)
-    return masked.sum(dim=0) / denom
+    return lambda_ * masked.sum(dim=0) / denom
 
 
 def dare_prune(
@@ -171,7 +175,9 @@ def dare_prune(
 ) -> torch.Tensor:
     if density >= 1.0:
         return tensor
-    mask = torch.rand(tensor.shape, generator=generator, device=tensor.device) < density
+    if density <= 0:
+        return torch.zeros_like(tensor)
+    mask = torch.rand(tensor.shape, generator=generator, device=generator.device).to(tensor.device) < density
     scaled = torch.where(mask, tensor / density, torch.zeros_like(tensor))
     return scaled
 
@@ -183,7 +189,7 @@ def dare_linear_merge(
     density: float,
     seed: int,
 ) -> torch.Tensor:
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen = torch.Generator(device=tensors[0].device).manual_seed(seed)
     pruned = [dare_prune(t, density, gen) for t in tensors]
     return linear_merge(pruned, weights, normalize)
 
@@ -196,7 +202,7 @@ def dare_ties_merge(
     majority_sign_method: str,
     seed: int,
 ) -> torch.Tensor:
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen = torch.Generator(device=tensors[0].device).manual_seed(seed)
     pruned = [dare_prune(t, density, gen) for t in tensors]
     return ties_merge(
         pruned,
@@ -224,7 +230,7 @@ def magprune(
         return torch.zeros_like(tensor)
     p_keep = (scaled / mean) * density
     p_keep = torch.clamp(p_keep, 0.0, 1.0)
-    keep = torch.rand(tensor.shape, generator=generator, device=tensor.device) < p_keep
+    keep = torch.rand(tensor.shape, generator=generator, device=generator.device).to(tensor.device) < p_keep
     safe = torch.where(p_keep == 0, torch.ones_like(p_keep), p_keep)
     return torch.where(keep, tensor / safe, torch.zeros_like(tensor))
 
@@ -237,7 +243,7 @@ def della_linear_merge(
     epsilon: float,
     seed: int,
 ) -> torch.Tensor:
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen = torch.Generator(device=tensors[0].device).manual_seed(seed)
     pruned = [magprune(t, density, epsilon, gen) for t in tensors]
     return linear_merge(pruned, weights, normalize)
 
@@ -251,7 +257,7 @@ def della_ties_merge(
     epsilon: float,
     seed: int,
 ) -> torch.Tensor:
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen = torch.Generator(device=tensors[0].device).manual_seed(seed)
     pruned = [magprune(t, density, epsilon, gen) for t in tensors]
     return ties_merge(
         pruned,
@@ -263,14 +269,14 @@ def della_ties_merge(
 
 
 def slerp(a: torch.Tensor, b: torch.Tensor, t: float) -> torch.Tensor:
-    a_flat = a.reshape(-1)
-    b_flat = b.reshape(-1)
-    a_norm = a_flat / (a_flat.norm() + 1e-8)
-    b_norm = b_flat / (b_flat.norm() + 1e-8)
-    dot = torch.clamp((a_norm * b_norm).sum(), -1.0, 1.0)
+    a, b = a.float(), b.float()
+    na, nb = a.norm(), b.norm()
+    if na == 0 or nb == 0:
+        return (1 - t) * a + t * b
+    dot = ((a / na) * (b / nb)).sum().clamp(-1, 1)
+    if dot.abs() >= 1 - 1e-6:
+        return (1 - t) * a + t * b
     omega = torch.acos(dot)
-    if omega == 0:
-        return a
     so = torch.sin(omega)
     out = (torch.sin((1.0 - t) * omega) / so) * a + (torch.sin(t * omega) / so) * b
     return out
@@ -292,7 +298,7 @@ def multislerp_merge(
     tensors: List[torch.Tensor], weights: List[float], normalize: bool
 ) -> torch.Tensor:
     ws = normalize_weights(weights, normalize)
-    flats = [t.reshape(-1) for t in tensors]
+    flats = [t.float().reshape(-1) for t in tensors]
     norms = [f.norm() + 1e-8 for f in flats]
     unit = [f / n for f, n in zip(flats, norms)]
     mean = sum(u * w for u, w in zip(unit, ws))
@@ -332,7 +338,7 @@ def estimate_density(
     samples = []
     gen = torch.Generator(device="cpu").manual_seed(seed)
     for t in tensors:
-        flat = t.flatten().abs()
+        flat = t.float().flatten().abs()
         n = flat.numel()
         if n == 0:
             continue
@@ -357,16 +363,19 @@ def compute_auto_strengths(
     keys: List[str],
     dtype: torch.dtype,
 ) -> Tuple[List[float], str]:
+    selected = set(keys)
     raw_l2 = []
     for adapter in adapters:
+        mapping = collect_lora_bases(adapter)
         norms = []
-        for key in keys:
-            if key in adapter:
-                norms.append(
-                    torch.linalg.vector_norm(adapter[key].to(dtype=dtype)).item()
-                )
-        mean_norm = sum(norms) / max(1, len(norms))
-        raw_l2.append(mean_norm)
+        if mapping:
+            for base, entry in mapping.items():
+                if base in selected or selected.intersection(entry.values()):
+                    delta = lora_delta(*_pair(adapter, entry))
+                    norms.append(delta.norm().item())
+        else:
+            norms = [adapter[k].float().norm().item() for k in keys if k in adapter]
+        raw_l2.append(sum(norms) / max(1, len(norms)))
     effective = [abs(w) * n for w, n in zip(weights, raw_l2)]
     current_energy = math.sqrt(sum(e * e for e in effective))
     reference_energy = max(effective) if effective else 0.0
@@ -417,7 +426,7 @@ def adaptive_select_for_key(
     seed: int = 42,
 ) -> AdaptiveDecision:
     contributing = [
-        (t, w) for t, w in zip(tensors, weights) if t.abs().sum().item() > 0
+        t.float() * w for t, w in zip(tensors, weights) if w and t.float().any()
     ]
     n = len(contributing)
     if n <= 1:
@@ -435,10 +444,10 @@ def adaptive_select_for_key(
     for i in range(len(contributing)):
         for j in range(i + 1, len(contributing)):
             conflicts.append(
-                sample_conflict_ratio(contributing[i][0], contributing[j][0], seed=seed)
+                sample_conflict_ratio(contributing[i], contributing[j], seed=seed)
             )
     avg_conflict = sum(conflicts) / max(1, len(conflicts))
-    norms = [torch.linalg.vector_norm(t).item() for t, _ in contributing]
+    norms = [torch.linalg.vector_norm(t).item() for t in contributing]
     max_norm = max(norms) if norms else 0.0
     min_norm = min(norms) if norms else 0.0
     mag_ratio = max_norm / min_norm if min_norm > 0 else 0.0
@@ -455,7 +464,7 @@ def adaptive_select_for_key(
             reasoning=f"conflict={avg_conflict:.3f}<=0.25 -> linear",
         )
     sign_method = "total" if mag_ratio > 2.0 else "frequency"
-    density = estimate_density([t for t, _ in contributing], seed=seed)
+    density = estimate_density(contributing, seed=seed)
     return AdaptiveDecision(
         key=key,
         method="ties",
@@ -517,8 +526,25 @@ def build_merge_report(
 def merge_tensor(
     tensors: List[torch.Tensor],
     config: MergeConfig,
+    key="", decisions=None,
 ) -> torch.Tensor:
-    method = config.method
+    if any(t.dtype != torch.float32 for t in tensors):
+        tensors = [t.float() for t in tensors]
+    method = config.method.removesuffix("_svd")
+    if method == "adaptive":
+        decision = adaptive_select_for_key(tensors, config.weights, key, config.seed)
+        if decisions is not None:
+            decisions.append(decision)
+        method = decision.method
+        config = replace(config, density=decision.density,
+                         majority_sign_method=decision.majority_sign_method)
+    if config.density == -1:
+        config = replace(config, density=estimate_density(tensors, seed=config.seed))
+    if method == "magnitude_prune":
+        tensors = [trim_topk(t, config.density) for t in tensors]
+        method = "linear"
+    if method in {"svd", "cat"}:
+        method = "linear"
     if method == "linear":
         return linear_merge(tensors, config.weights, config.normalize)
     if method == "task_arithmetic":
@@ -532,13 +558,14 @@ def merge_tensor(
             config.normalize,
             config.density,
             config.majority_sign_method,
+            config.lambda_,
         )
     if method == "dare_linear":
         return dare_linear_merge(
             tensors, config.weights, config.normalize, config.density, config.seed
         )
     if method == "dare_ties":
-        return dare_ties_merge(
+        return config.lambda_ * dare_ties_merge(
             tensors,
             config.weights,
             config.normalize,
@@ -556,7 +583,7 @@ def merge_tensor(
             config.seed,
         )
     if method == "della":
-        return della_ties_merge(
+        return config.lambda_ * della_ties_merge(
             tensors,
             config.weights,
             config.normalize,
@@ -579,32 +606,9 @@ def merge_tensor(
 def select_config_for_key(key: str, config: MergeConfig) -> MergeConfig:
     for rule in config.per_key_rules:
         if re.search(rule.pattern, key):
-            return MergeConfig(
-                method=rule.method or config.method,
-                weights=config.weights if rule.weights is None else rule.weights,
-                normalize=(
-                    config.normalize if rule.normalize is None else rule.normalize
-                ),
-                density=config.density if rule.density is None else rule.density,
-                majority_sign_method=(
-                    config.majority_sign_method
-                    if rule.majority_sign_method is None
-                    else rule.majority_sign_method
-                ),
-                seed=config.seed,
-                lambda_=config.lambda_ if rule.lambda_ is None else rule.lambda_,
-                t=config.t if rule.t is None else rule.t,
-                epsilon=config.epsilon if rule.epsilon is None else rule.epsilon,
-                include=config.include,
-                exclude=config.exclude,
-                union=config.union,
-                dtype=config.dtype,
-                output_dtype=config.output_dtype,
-                per_key_rules=config.per_key_rules,
-                svd_rank=config.svd_rank if rule.svd_rank is None else rule.svd_rank,
-                auto_strength=config.auto_strength,
-                report=config.report,
-            )
+            overrides = {k: v for k, v in vars(rule).items()
+                         if k != "pattern" and v is not None}
+            return replace(config, **overrides)
     return config
 
 
@@ -628,96 +632,107 @@ def resolve_keys(adapters: List[Dict[str, torch.Tensor]], union: bool) -> List[s
     return sorted(keys)
 
 
+_FACTOR = re.compile(r"(?:^|\.)(?:lora_([aAbB])(?:\.([^.]+)\.weight|\.weight)?|lora_(down|up)(?:\.weight)?)$")
+_ALPHA = re.compile(r"(?:^|\.)(?:lora_)?alpha$")
+_AUX = re.compile(
+    r"(?:^|\.)(?:dora_scale|lora_magnitude_vector|diff_b|diff|modules_to_save|"
+    r"lora_[Bb](?:\.[^.]+)?\.bias|hada_[^.]*|lokr_[^.]*)(?:\.|$)"
+)
+
+
 def lora_key_parts(key: str) -> Optional[Tuple[str, str]]:
-    suffixes = [
-        (".lora_A.weight", "A"),
-        (".lora_B.weight", "B"),
-        ("lora_A.weight", "A"),
-        ("lora_B.weight", "B"),
-        (".lora_a", "A"),
-        (".lora_b", "B"),
-        ("lora_a", "A"),
-        ("lora_b", "B"),
-    ]
-    for suffix, kind in suffixes:
-        if key.endswith(suffix):
-            base = key[: -len(suffix)].rstrip(".")
-            return base, kind
+    match = _FACTOR.search(key)
+    if match:
+        kind, _, direction = match.groups()
+        return key[:match.start()], kind.upper() if kind else {"down": "A", "up": "B"}[direction]
+    match = _ALPHA.search(key)
+    if match:
+        return key[:match.start()], "alpha"
     return None
 
 
-def collect_lora_bases(adapter: Dict[str, torch.Tensor]) -> Dict[str, Dict[str, str]]:
-    bases: Dict[str, Dict[str, str]] = {}
+def collect_lora_bases(adapter):
+    bases = {}
     for key in adapter.keys():
-        parts = lora_key_parts(key)
-        if parts is None:
+        if _AUX.search(key):
             continue
-        base, kind = parts
-        entry = bases.setdefault(base, {})
-        entry[kind] = key
-    return bases
+        parts = lora_key_parts(key)
+        if parts:
+            base, kind = parts
+            entry = bases.setdefault(base, {})
+            if kind in entry:
+                raise ValueError(f"ambiguous {kind} keys for {base}: {entry[kind]}, {key}")
+            entry[kind] = key
+    return {base: entry for base, entry in bases.items() if "A" in entry or "B" in entry}
 
 
-def resolve_lora_bases(
-    adapters: List[Dict[str, torch.Tensor]], union: bool
-) -> List[str]:
-    base_sets = []
-    for adapter in adapters:
-        bases = collect_lora_bases(adapter)
-        base_sets.append(set(bases.keys()))
-    if not base_sets:
-        return []
-    if union:
-        merged = set()
-        for s in base_sets:
-            merged.update(s)
-        return sorted(merged)
-    merged = base_sets[0]
-    for s in base_sets[1:]:
-        merged = merged.intersection(s)
-    return sorted(merged)
+def resolve_lora_bases(adapters, union):
+    return resolve_keys([collect_lora_bases(a) for a in adapters], union)
 
 
-def svd_factor(
-    delta: torch.Tensor, rank: Optional[int]
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    u, s, vh = torch.linalg.svd(delta, full_matrices=False)
-    r = s.numel() if rank is None else min(rank, s.numel())
-    if r <= 0:
-        raise ValueError("svd_rank must be >= 1")
-    s_root = s[:r].sqrt()
-    b = u[:, :r] * s_root
-    a = s_root[:, None] * vh[:r, :]
+def _delta_shape(a, b):
+    if a.ndim not in (2, 4) or b.ndim != a.ndim or not a.numel() or not b.numel():
+        raise ValueError("expected nonempty 2D or Conv2d factors")
+    if a.shape[0] != b.shape[1]:
+        raise ValueError("rank mismatch")
+    kernel = a.shape[2:]
+    if a.ndim == 4 and b.shape[2:] != (1, 1):
+        if kernel not in ((1, 1), b.shape[2:]):
+            raise ValueError("kernel mismatch")
+        kernel = b.shape[2:]
+    return (b.shape[0], a.shape[1], *kernel)
+
+
+def _pair(state, entry, dtype=None):
+    if "A" not in entry or "B" not in entry:
+        raise ValueError(f"missing pair for {next(iter(entry.values()))}")
+    a, b = state[entry["A"]], state[entry["B"]]
+    _delta_shape(a, b)
+    if _FACTOR.search(entry["A"])[2] != _FACTOR.search(entry["B"])[2]:
+        raise ValueError("mismatched adapter names")
+    if dtype is not None:
+        a, b = a.to(dtype), b.to(dtype)
+    if "alpha" in entry:
+        alpha = state[entry["alpha"]]
+        if alpha.numel() != 1 or not math.isfinite(alpha.item()):
+            raise ValueError(f"invalid alpha: {entry['alpha']}")
+        b = b.float() * (alpha.item() / a.shape[0])
     return a, b
 
 
-def build_lora_pairs(
-    adapters: List[Dict[str, torch.Tensor]],
-    bases: List[str],
-    dtype: torch.dtype,
-) -> Dict[str, List[Tuple[torch.Tensor, torch.Tensor]]]:
-    pairs: Dict[str, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
-    for base in bases:
-        group: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        ref_shape: Optional[Tuple[torch.Size, torch.Size]] = None
-        for adapter in adapters:
-            mapping = collect_lora_bases(adapter).get(base)
-            if mapping is None or "A" not in mapping or "B" not in mapping:
-                group.append((torch.empty(0), torch.empty(0)))
-                continue
-            a = adapter[mapping["A"]].to(dtype=dtype)
-            b = adapter[mapping["B"]].to(dtype=dtype)
-            if ref_shape is None:
-                ref_shape = (a.shape, b.shape)
-            if ref_shape != (a.shape, b.shape):
-                raise ValueError(f"shape mismatch for base {base}")
-            group.append((a, b))
-        pairs[base] = group
+def _group(adapters, maps, base, dtype=None):
+    pairs = [_pair(state, m[base], dtype) if base in m else (torch.empty(0), torch.empty(0))
+             for state, m in zip(adapters, maps)]
+    if len({_delta_shape(a, b) for a, b in pairs if a.numel()}) > 1:
+        raise ValueError(f"shape mismatch for base {base}")
     return pairs
 
 
+def build_lora_pairs(adapters, bases, dtype):
+    maps = [collect_lora_bases(a) for a in adapters]
+    return {base: _group(adapters, maps, base, dtype) for base in bases}
+
+
 def lora_delta(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return b @ a
+    shape = _delta_shape(a, b)
+    a, b = a.float(), b.float()
+    if b.ndim == 4 and b.shape[2:] != (1, 1):
+        return torch.einsum("orhw,rihw->oihw", b, a)
+    return (b.flatten(1) @ a.flatten(1)).reshape(shape)
+
+
+def svd_factor(delta: torch.Tensor, rank: Optional[int]):
+    if delta.ndim not in (2, 4):
+        raise ValueError("expected a matrix or Conv2d kernel")
+    u, s, vh = torch.linalg.svd(delta.float().flatten(1), full_matrices=False)
+    r = s.numel() if rank is None else min(rank, s.numel())
+    if r <= 0:
+        raise ValueError("svd_rank must be >= 1")
+    root = s[:r].sqrt()
+    a = (root[:, None] * vh[:r]).reshape(r, *delta.shape[1:])
+    b = u[:, :r] * root
+    b = b.contiguous()
+    return a.contiguous(), b[:, :, None, None] if delta.ndim == 4 else b
 
 
 def lora_output_keys(base: str) -> Tuple[str, str]:
@@ -725,424 +740,187 @@ def lora_output_keys(base: str) -> Tuple[str, str]:
     return f"{clean}.lora_A.weight", f"{clean}.lora_B.weight"
 
 
-def lora_deltas_from_pairs(
-    pairs: List[Tuple[torch.Tensor, torch.Tensor]],
-) -> List[torch.Tensor]:
-    deltas_raw: List[Optional[torch.Tensor]] = []
-    ref_delta: Optional[torch.Tensor] = None
-    for a, b in pairs:
-        if a.numel() == 0 or b.numel() == 0:
-            deltas_raw.append(None)
+def lora_deltas_from_pairs(pairs):
+    deltas = [lora_delta(a, b) if a.numel() else None for a, b in pairs]
+    ref = next((d for d in deltas if d is not None), None)
+    if ref is None or any(d is not None and d.shape != ref.shape for d in deltas):
+        raise ValueError("missing or incompatible LoRA deltas")
+    return [torch.zeros_like(ref) if d is None else d for d in deltas]
+
+
+def lora_cat_merge(pairs, weights, normalize):
+    downs, ups = [], []
+    for (a, b), w in zip(pairs, normalize_weights(weights, normalize)):
+        if not a.numel():
             continue
-        delta = lora_delta(a, b)
-        if ref_delta is None:
-            ref_delta = delta
-        elif delta.shape != ref_delta.shape:
-            raise ValueError("shape mismatch for lora deltas")
-        deltas_raw.append(delta)
-    if ref_delta is None:
-        raise ValueError("no lora pairs available for merge")
-    return [torch.zeros_like(ref_delta) if d is None else d for d in deltas_raw]
+        if b.ndim == 4 and b.shape[2:] != (1, 1):
+            a, b = svd_factor(lora_delta(a, b), None)
+        downs.append(a.float() * w)
+        ups.append(b.float())
+    return torch.cat(downs), torch.cat(ups, dim=1)
 
 
-def lora_cat_merge(
-    pairs: List[Tuple[torch.Tensor, torch.Tensor]],
-    weights: List[float],
-    normalize: bool,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    ws = normalize_weights(weights, normalize)
-    a_list = []
-    b_list = []
-    for (a, b), w in zip(pairs, ws):
-        if a.numel() == 0 or b.numel() == 0:
-            raise ValueError("cat merge requires all adapters to have A and B")
-        a_list.append(a * w)
-        b_list.append(b)
-    a_cat = torch.cat(a_list, dim=0)
-    b_cat = torch.cat(b_list, dim=1)
-    return a_cat, b_cat
+def lora_delta_merge(pairs, config, method, key="", decisions=None):
+    if method == "cat":
+        return lora_cat_merge(pairs, config.weights, config.normalize)
+    delta = merge_tensor(lora_deltas_from_pairs(pairs), replace(config, method=method),
+                     key, decisions if decisions is not None else [])
+    rank = config.svd_rank
+    if rank is None:
+        rank = max(a.shape[0] for a, _ in pairs)
+    return svd_factor(delta, rank)
 
 
-def lora_delta_merge(
-    pairs: List[Tuple[torch.Tensor, torch.Tensor]],
-    config: MergeConfig,
-    method: str,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    deltas = lora_deltas_from_pairs(pairs)
-    if method == "svd":
-        merged = linear_merge(deltas, config.weights, config.normalize)
-        return svd_factor(merged, config.svd_rank)
-    if method == "ties_svd":
-        merged = ties_merge(
-            deltas,
-            config.weights,
-            config.normalize,
-            config.density,
-            config.majority_sign_method,
-        )
-        return svd_factor(merged, config.svd_rank)
-    if method == "dare_linear_svd":
-        merged = dare_linear_merge(
-            deltas,
-            config.weights,
-            config.normalize,
-            config.density,
-            config.seed,
-        )
-        return svd_factor(merged, config.svd_rank)
-    if method == "dare_ties_svd":
-        merged = dare_ties_merge(
-            deltas,
-            config.weights,
-            config.normalize,
-            config.density,
-            config.majority_sign_method,
-            config.seed,
-        )
-        return svd_factor(merged, config.svd_rank)
-    if method in {"magnitude_prune", "magnitude_prune_svd"}:
-        pruned = [trim_topk(d, config.density) for d in deltas]
-        merged = linear_merge(pruned, config.weights, config.normalize)
-        return svd_factor(merged, config.svd_rank)
-    raise ValueError(f"unknown lora delta method: {method}")
+def _requires_delta(method):
+    return method in {"svd", "cat"} or method.endswith("_svd")
 
 
-def merge_loras_generic(
-    adapters: List[Dict[str, torch.Tensor]],
-    config: MergeConfig,
-    list_keys: bool,
-) -> Dict[str, torch.Tensor]:
-    keys = resolve_keys(adapters, config.union)
-    keys = filter_keys(keys, config.include, config.exclude)
-    if not keys:
-        raise ValueError("no shared tensors across inputs")
-    merged: Dict[str, torch.Tensor] = {}
-    if list_keys:
-        for key in keys:
-            print(key)
-        return merged
-
-    weights = list(config.weights)
-    auto_strength_info: Optional[str] = None
+def _prepare(adapters, config, allow_generic=False):
+    maps = [collect_lora_bases(a) for a in adapters]
+    for adapter in adapters:
+        for key in adapter:
+            if _AUX.search(key):
+                warnings.warn(f"Skipping unsupported auxiliary tensor {key}", stacklevel=2)
+    bases = filter_keys(resolve_keys(maps, config.union), config.include, config.exclude)
+    extras = []
+    if allow_generic:
+        extras = [k for k in filter_keys(resolve_keys(adapters, config.union),
+                                         config.include, config.exclude)
+                  if not lora_key_parts(k) and not _AUX.search(k)]
+    if not bases and not extras:
+        if not any(maps) and any(_AUX.search(k) for state in adapters for k in state):
+            return maps, [], [], config, None
+        raise ValueError("no shared supported tensors across inputs")
+    info = None
     if config.auto_strength:
-        weights, auto_strength_info = compute_auto_strengths(
-            adapters, config.weights, keys, config.dtype
-        )
-
-    decisions: List[AdaptiveDecision] = []
-    for key in keys:
-        per_config = select_config_for_key(key, config)
-        if config.auto_strength:
-            per_config = MergeConfig(
-                method=per_config.method,
-                weights=weights,
-                normalize=per_config.normalize,
-                density=per_config.density,
-                majority_sign_method=per_config.majority_sign_method,
-                seed=per_config.seed,
-                lambda_=per_config.lambda_,
-                t=per_config.t,
-                epsilon=per_config.epsilon,
-                include=per_config.include,
-                exclude=per_config.exclude,
-                union=per_config.union,
-                dtype=per_config.dtype,
-                output_dtype=per_config.output_dtype,
-                per_key_rules=per_config.per_key_rules,
-                svd_rank=per_config.svd_rank,
-                auto_strength=per_config.auto_strength,
-                report=per_config.report,
-            )
-        tensors: List[torch.Tensor] = []
-        shapes: List[torch.Size] = []
-        for a in adapters:
-            if key in a:
-                tensor = a[key].to(dtype=per_config.dtype)
-                tensors.append(tensor)
-                shapes.append(tensor.shape)
-            else:
-                shapes.append(torch.Size())
-        shape_set = {s for s in shapes if len(s) > 0}
-        if len(shape_set) == 0:
-            continue
-        if len(shape_set) > 1:
-            raise ValueError(f"shape mismatch for key {key}")
-        shape = next(iter(shape_set))
-        filled: List[torch.Tensor] = []
-        for a in adapters:
-            if key in a:
-                filled.append(a[key].to(dtype=per_config.dtype))
-            else:
-                filled.append(torch.zeros(shape, dtype=per_config.dtype))
-
-        if per_config.method == "adaptive":
-            decision = adaptive_select_for_key(
-                filled, per_config.weights, key, seed=per_config.seed
-            )
-            decisions.append(decision)
-            per_config = MergeConfig(
-                method=decision.method,
-                weights=per_config.weights,
-                normalize=per_config.normalize if decision.method != "linear" else True,
-                density=decision.density,
-                majority_sign_method=decision.majority_sign_method,
-                seed=per_config.seed,
-                lambda_=per_config.lambda_,
-                t=per_config.t,
-                epsilon=per_config.epsilon,
-                include=per_config.include,
-                exclude=per_config.exclude,
-                union=per_config.union,
-                dtype=per_config.dtype,
-                output_dtype=per_config.output_dtype,
-                per_key_rules=per_config.per_key_rules,
-                svd_rank=per_config.svd_rank,
-                auto_strength=per_config.auto_strength,
-                report=per_config.report,
-            )
-
-        needs_density = per_config.method in {
-            "ties", "dare_linear", "dare_ties", "della_linear", "della",
-        }
-        if per_config.density == -1.0 and needs_density:
-            per_config = MergeConfig(
-                method=per_config.method,
-                weights=per_config.weights,
-                normalize=per_config.normalize,
-                density=estimate_density(filled, seed=per_config.seed),
-                majority_sign_method=per_config.majority_sign_method,
-                seed=per_config.seed,
-                lambda_=per_config.lambda_,
-                t=per_config.t,
-                epsilon=per_config.epsilon,
-                include=per_config.include,
-                exclude=per_config.exclude,
-                union=per_config.union,
-                dtype=per_config.dtype,
-                output_dtype=per_config.output_dtype,
-                per_key_rules=per_config.per_key_rules,
-                svd_rank=per_config.svd_rank,
-                auto_strength=per_config.auto_strength,
-                report=per_config.report,
-            )
-
-        merged_tensor = merge_tensor(
-            filled,
-            per_config,
-        )
-        merged[key] = merged_tensor.to(dtype=per_config.output_dtype)
-
-    if config.report and (decisions or auto_strength_info):
-        adapter_stats = []
-        for i, adapter in enumerate(adapters):
-            norms = []
-            for key in keys:
-                if key in adapter:
-                    norms.append(
-                        torch.linalg.vector_norm(
-                            adapter[key].to(dtype=config.dtype)
-                        ).item()
-                    )
-            adapter_stats.append({
-                "mean_l2": sum(norms) / max(1, len(norms)),
-                "key_count": len([k for k in keys if k in adapter]),
-            })
-        report_text = build_merge_report(decisions, adapter_stats, auto_strength_info)
-        print(report_text, file=sys.stderr)
-
-    return merged
+        weights, info = compute_auto_strengths(adapters, config.weights, bases or extras, config.dtype)
+        config = replace(config, weights=weights)
+    return maps, bases, extras, config, info
 
 
-def merge_loras_lora(
-    adapters: List[Dict[str, torch.Tensor]],
-    config: MergeConfig,
-    list_keys: bool,
-) -> Dict[str, torch.Tensor]:
-    bases = resolve_lora_bases(adapters, config.union)
-    bases = filter_keys(bases, config.include, config.exclude)
-    if not bases:
-        raise ValueError("no shared lora tensors across inputs")
-    merged: Dict[str, torch.Tensor] = {}
-    if list_keys:
-        for base in bases:
-            a_key, b_key = lora_output_keys(base)
-            print(a_key)
-            print(b_key)
-        return merged
-    pairs = build_lora_pairs(adapters, bases, config.dtype)
+def _report(config, decisions, info):
+    if config.report:
+        print(build_merge_report(decisions, auto_strength_info=info), file=sys.stderr)
+
+
+def _merge(adapters, config, list_keys, *, delta_only):
+    if config.space not in {"auto", "delta", "factor"}:
+        raise ValueError("unknown merge space")
+    maps, bases, extras, config, info = _prepare(
+        adapters, config, not delta_only and not _requires_delta(config.method)
+        and config.space != "delta"
+    )
+    output, decisions = {}, []
     for base in bases:
-        per_config = select_config_for_key(base, config)
-        group = pairs[base]
-        if per_config.method == "cat":
-            a, b = lora_cat_merge(group, per_config.weights, per_config.normalize)
-        else:
-            a, b = lora_delta_merge(group, per_config, per_config.method)
-        a_key, b_key = lora_output_keys(base)
-        merged[a_key] = a.to(dtype=per_config.output_dtype)
-        merged[b_key] = b.to(dtype=per_config.output_dtype)
-    return merged
-
-
-def apply_lora_to_base(
-    base: Dict[str, torch.Tensor],
-    adapters: List[Dict[str, torch.Tensor]],
-    config: MergeConfig,
-    base_replace: List[Tuple[str, str]],
-    add_prefix: str,
-    strip_prefix: str,
-    scale: float,
-) -> Dict[str, torch.Tensor]:
-    bases_list = resolve_lora_bases(adapters, config.union)
-    bases_list = filter_keys(bases_list, config.include, config.exclude)
-    if not bases_list:
-        raise ValueError("no shared lora tensors across inputs")
-    pairs = build_lora_pairs(adapters, bases_list, config.dtype)
-
-    weights = list(config.weights)
-    auto_strength_info: Optional[str] = None
-    if config.auto_strength:
-        all_keys: List[str] = []
-        for adapter in adapters:
-            all_keys.extend(adapter.keys())
-        unique_keys = sorted(set(all_keys))
-        weights, auto_strength_info = compute_auto_strengths(
-            adapters, config.weights, unique_keys, config.dtype
-        )
-
-    decisions: List[AdaptiveDecision] = []
-    output = {k: v.clone().to(dtype=config.output_dtype) for k, v in base.items()}
-    for base_key in bases_list:
-        group = pairs[base_key]
-        per_config = select_config_for_key(base_key, config)
-        if config.auto_strength:
-            per_config = MergeConfig(
-                method=per_config.method,
-                weights=weights,
-                normalize=per_config.normalize,
-                density=per_config.density,
-                majority_sign_method=per_config.majority_sign_method,
-                seed=per_config.seed,
-                lambda_=per_config.lambda_,
-                t=per_config.t,
-                epsilon=per_config.epsilon,
-                include=per_config.include,
-                exclude=per_config.exclude,
-                union=per_config.union,
-                dtype=per_config.dtype,
-                output_dtype=per_config.output_dtype,
-                per_key_rules=per_config.per_key_rules,
-                svd_rank=per_config.svd_rank,
-                auto_strength=per_config.auto_strength,
-                report=per_config.report,
-            )
-        deltas = lora_deltas_from_pairs(group)
-        if not deltas:
+        entries = [m[base] for m in maps if base in m]
+        if any("A" not in e or "B" not in e for e in entries):
+            raise ValueError(f"missing pair for {base}")
+        ak, bk = entries[0]["A"], entries[0]["B"]
+        alpha = next((e["alpha"] for e in entries if "alpha" in e), None)
+        if list_keys:
+            print(ak, bk, sep="\n")
+            if alpha:
+                print(alpha)
             continue
-
-        if per_config.method == "adaptive":
-            decision = adaptive_select_for_key(
-                deltas, per_config.weights, base_key, seed=per_config.seed
-            )
-            decisions.append(decision)
-            per_config = MergeConfig(
-                method=decision.method,
-                weights=per_config.weights,
-                normalize=per_config.normalize if decision.method != "linear" else True,
-                density=decision.density,
-                majority_sign_method=decision.majority_sign_method,
-                seed=per_config.seed,
-                lambda_=per_config.lambda_,
-                t=per_config.t,
-                epsilon=per_config.epsilon,
-                include=per_config.include,
-                exclude=per_config.exclude,
-                union=per_config.union,
-                dtype=per_config.dtype,
-                output_dtype=per_config.output_dtype,
-                per_key_rules=per_config.per_key_rules,
-                svd_rank=per_config.svd_rank,
-                auto_strength=per_config.auto_strength,
-                report=per_config.report,
-            )
-
-        needs_density = per_config.method in {
-            "ties", "dare_linear", "dare_ties", "della_linear", "della",
-        }
-        if per_config.density == -1.0 and needs_density:
-            per_config = MergeConfig(
-                method=per_config.method,
-                weights=per_config.weights,
-                normalize=per_config.normalize,
-                density=estimate_density(deltas, seed=per_config.seed),
-                majority_sign_method=per_config.majority_sign_method,
-                seed=per_config.seed,
-                lambda_=per_config.lambda_,
-                t=per_config.t,
-                epsilon=per_config.epsilon,
-                include=per_config.include,
-                exclude=per_config.exclude,
-                union=per_config.union,
-                dtype=per_config.dtype,
-                output_dtype=per_config.output_dtype,
-                per_key_rules=per_config.per_key_rules,
-                svd_rank=per_config.svd_rank,
-                auto_strength=per_config.auto_strength,
-                report=per_config.report,
-            )
-
-        if per_config.method in {
-            "cat",
-            "svd",
-            "ties_svd",
-            "dare_linear_svd",
-            "dare_ties_svd",
-            "magnitude_prune",
-            "magnitude_prune_svd",
-        }:
-            a, b = lora_delta_merge(group, per_config, per_config.method)
-            delta = lora_delta(a, b)
+        pairs = _group(adapters, maps, base, config.dtype)
+        cfg = select_config_for_key(base, config)
+        factor_configs = [select_config_for_key(k, config) for k in (ak, bk)]
+        if cfg is config:
+            cfg = next((rule for rule in factor_configs if _requires_delta(rule.method)
+                        and rule is not config), config)
+        shapes = {(a.shape, b.shape) for a, b in pairs if a.numel()}
+        conventions = {(e["A"], e["B"]) for e in entries}
+        incompatible = len(shapes) > 1 or len(conventions) > 1
+        if cfg.space == "factor" and len(shapes) > 1:
+            raise ValueError(f"factor space requires matching ranks and shapes for {base}")
+        if (delta_only or _requires_delta(cfg.method) or cfg.space == "delta"
+                or (cfg.space == "auto" and incompatible)):
+            a, b = lora_delta_merge(pairs, cfg, cfg.method, base, decisions)
         else:
-            delta = merge_tensor(deltas, per_config)
-        mapped = base_key.rstrip(".")
-        if strip_prefix and mapped.startswith(strip_prefix):
-            mapped = mapped[len(strip_prefix) :]
-        for pattern, repl in base_replace:
-            mapped = re.sub(pattern, repl, mapped)
-        mapped = f"{add_prefix}{mapped}"
-        if not mapped.endswith(".weight"):
-            mapped = f"{mapped}.weight"
-        if mapped not in output:
-            raise ValueError(f"base weight not found for {mapped}")
-        output[mapped] = (
-            output[mapped] + delta.to(dtype=per_config.output_dtype) * scale
-        )
-
-    if config.report and (decisions or auto_strength_info):
-        report_text = build_merge_report(decisions, None, auto_strength_info)
-        print(report_text, file=sys.stderr)
-
+            factors = []
+            for key, column, factor_cfg in zip((ak, bk), zip(*pairs), factor_configs):
+                ref = next(t for t in column if t.numel())
+                tensors = [t if t.numel() else torch.zeros_like(ref) for t in column]
+                factors.append(merge_tensor(tensors, cfg if factor_cfg is config else factor_cfg, key, decisions))
+            a, b = factors
+        output[ak], output[bk] = a.to(cfg.output_dtype), b.to(cfg.output_dtype)
+        if alpha:
+            output[alpha] = a.new_tensor(float(a.shape[0]), dtype=torch.float32)
+    for key in extras:
+        if list_keys:
+            print(key)
+            continue
+        cfg = select_config_for_key(key, config)
+        ref = next(a[key] for a in adapters if key in a)
+        tensors = [a[key].to(cfg.dtype).float() if key in a else torch.zeros_like(ref, dtype=torch.float32)
+                   for a in adapters]
+        if any(t.shape != ref.shape for t in tensors):
+            raise ValueError(f"shape mismatch for {key}")
+        output[key] = merge_tensor(tensors, cfg, key, decisions).to(cfg.output_dtype)
+    _report(config, decisions, info)
     return output
 
 
-def extract_lora_from_models(
-    base: Dict[str, torch.Tensor],
-    tuned: Dict[str, torch.Tensor],
-    config: MergeConfig,
-    prefix: str,
-) -> Dict[str, torch.Tensor]:
-    keys = sorted(set(base.keys()).intersection(set(tuned.keys())))
-    keys = filter_keys(keys, config.include, config.exclude)
-    if not keys:
-        raise ValueError("no shared tensors across inputs")
-    output: Dict[str, torch.Tensor] = {}
-    for key in keys:
-        if base[key].ndim != 2:
-            continue
-        delta = tuned[key].to(dtype=config.dtype) - base[key].to(dtype=config.dtype)
-        a, b = svd_factor(delta, config.svd_rank)
-        base_name = key[:-7] if key.endswith(".weight") else key
-        output[f"{prefix}{base_name}.lora_A.weight"] = a.to(dtype=config.output_dtype)
-        output[f"{prefix}{base_name}.lora_B.weight"] = b.to(dtype=config.output_dtype)
+def merge_loras_generic(adapters, config, list_keys=False):
+    return _merge(adapters, config, list_keys, delta_only=False)
+
+
+def merge_loras_lora(adapters, config, list_keys=False):
+    return _merge(adapters, config, list_keys, delta_only=True)
+
+
+def apply_lora_to_base(base, adapters, config, base_replace, add_prefix, strip_prefix, scale):
+    maps, bases, _, config, info = _prepare(adapters, config)
+    decisions, targets, output = [], {}, {}
+    for name in bases:
+        mapped = name.removeprefix(strip_prefix)
+        for pattern, repl in base_replace:
+            mapped = re.sub(pattern, repl, mapped)
+        mapped = add_prefix + mapped
+        if not mapped.endswith(".weight"):
+            mapped += ".weight"
+        targets.setdefault(mapped, []).append(name)
+    with open_state(base) as (state, _):
+        keys = state.keys()
+        missing = targets.keys() - set(keys)
+        if missing:
+            raise ValueError(f"base weight not found for {sorted(missing)[0]}")
+        for key in keys:
+            value = state[key]
+            if key not in targets:
+                output[key] = value
+                continue
+            value = value.float()
+            for name in targets[key]:
+                cfg = select_config_for_key(name, config)
+                pairs = _group(adapters, maps, name, cfg.dtype)
+                delta = merge_tensor(lora_deltas_from_pairs(pairs), cfg, name, decisions)
+                if cfg.method != "cat" and cfg.svd_rank is not None:
+                    delta = lora_delta(*svd_factor(delta, cfg.svd_rank))
+                if value.shape != delta.shape:
+                    raise ValueError(f"base shape mismatch for {key}")
+                value = value + delta * scale
+            output[key] = value.to(config.output_dtype)
+    _report(config, decisions, info)
+    return output
+
+
+def extract_lora_from_models(base, tuned, config, prefix):
+    output = {}
+    with open_state(base) as (original, _), open_state(tuned) as (trained, _):
+        keys = sorted(set(original.keys()).intersection(trained.keys()))
+        for key in filter_keys(keys, config.include, config.exclude):
+            value = original[key]
+            if value.ndim not in (2, 4):
+                continue
+            other = trained[key]
+            if other.shape != value.shape:
+                raise ValueError(f"shape mismatch for {key}")
+            a, b = svd_factor(other.to(config.dtype).float() - value.to(config.dtype).float(), config.svd_rank)
+            ak, bk = lora_output_keys(prefix + key.removesuffix(".weight"))
+            output[ak], output[bk] = a.to(config.output_dtype), b.to(config.output_dtype)
+    if not output:
+        raise ValueError("no shared matrix or Conv2d weights")
     return output
 
 
@@ -1162,9 +940,13 @@ def convert_state_dict(
         for pattern, repl in replace:
             new_key = re.sub(pattern, repl, new_key)
         if rename_lora:
-            new_key = new_key.replace("lora_a", "lora_A.weight")
-            new_key = new_key.replace("lora_b", "lora_B.weight")
+            new_key = re.sub(
+                r"(^|\.)lora_([ab])(?:\.weight)?$",
+                lambda m: f"{m[1]}lora_{m[2].upper()}.weight", new_key,
+            )
         new_key = f"{add_prefix}{new_key}"
+        if new_key in output:
+            raise ValueError(f"duplicate converted key: {new_key}")
         if any(re.search(p, new_key) for p in transpose_patterns):
             output[new_key] = value.transpose(0, 1).contiguous()
         else:
@@ -1175,172 +957,101 @@ def convert_state_dict(
 def preset_transform(
     preset: str,
 ) -> Tuple[str, str, List[Tuple[str, str]], List[str], bool]:
-    if preset == "peft":
-        return "", "", [], [], False
-    if preset == "kohya":
-        return (
-            "",
-            "",
-            [
-                (r"\.lora_down\.weight$", ".lora_A.weight"),
-                (r"\.lora_up\.weight$", ".lora_B.weight"),
-                (r"\.lora_down$", ".lora_A.weight"),
-                (r"\.lora_up$", ".lora_B.weight"),
-            ],
-            [],
-            False,
-        )
+    if preset not in {"peft", "kohya", "diffusers"}:
+        raise ValueError("unknown preset")
+    replacements = []
     if preset == "diffusers":
-        return (
-            "",
-            "",
-            [
-                (r"\.lora_down\.weight$", ".lora_A.weight"),
-                (r"\.lora_up\.weight$", ".lora_B.weight"),
-            ],
-            [],
-            False,
-        )
-    raise ValueError("unknown preset")
+        replacements.append((r"^base_model\.model\.", ""))
+    if preset == "kohya":
+        replacements.append((r"(^|\.)lora_alpha$", r"\1alpha"))
+    for letter, direction in (("A", "down"), ("B", "up")):
+        target = direction if preset == "kohya" else letter
+        pattern = rf"(^|\.)lora_(?:[{letter}{letter.lower()}](?:\.[^.]+\.weight|\.weight)?|{direction}(?:\.weight)?)$"
+        replacements.append((pattern, rf"\1lora_{target}.weight"))
+    return "", "", replacements, [], False
 
 
-def inspect_adapter(
-    state: Dict[str, torch.Tensor],
-    top_n: int,
-    include: Optional[List[str]],
-    exclude: Optional[List[str]],
-) -> Dict[str, object]:
-    keys = sorted(state.keys())
-    if include:
-        keys = [k for k in keys if any(re.search(p, k) for p in include)]
-    if exclude:
-        keys = [k for k in keys if not any(re.search(p, k) for p in exclude)]
-    bases = resolve_lora_bases([state], union=True)
-    bases = filter_keys(bases, include or [], exclude or [])
-    modules = []
-    norms = []
-    for base in bases:
-        mapping = collect_lora_bases(state).get(base, {})
-        a_key = mapping.get("A")
-        b_key = mapping.get("B")
-        if not a_key or not b_key:
+def inspect_adapter(state, top_n, include, exclude, fast=False, timeout_s=None):
+    start = time.monotonic()
+    mapping = collect_lora_bases(state)
+    selected = set(filter_keys(sorted(mapping), include or [], exclude or []))
+    keys = []
+    for key in state.keys():
+        parts = lora_key_parts(key)
+        if parts and parts[0] in mapping:
+            if parts[0] in selected:
+                keys.append(key)
+        elif filter_keys([key], include or [], exclude or []):
+            keys.append(key)
+    modules, norms = [], []
+    timed_out = False
+    for base in sorted(selected):
+        if timeout_s is not None and time.monotonic() - start > timeout_s:
+            timed_out = True
+            break
+        entry = mapping[base]
+        module = dict(module=base, rank=None, dtype=None,
+                      alpha_present="alpha" in entry, sparsity=None)
+        modules.append(module)
+        try:
+            a, b = _pair(state, entry)
+        except ValueError as exc:
+            module["error"] = str(exc)
             continue
-        a = state[a_key]
-        b = state[b_key]
-        rank = a.shape[0] if a.ndim == 2 else None
-        dtype = str(a.dtype)
-        alpha_present = False
-        for candidate in [
-            f"{base}.alpha",
-            f"{base}.lora_alpha",
-            f"{base}alpha",
-            f"{base}lora_alpha",
-        ]:
-            if candidate in state:
-                alpha_present = True
-                break
-        sparsity = None
-        if a.numel() > 0 and b.numel() > 0:
-            zeros = (a == 0).sum().item() + (b == 0).sum().item()
-            sparsity = zeros / float(a.numel() + b.numel())
-            delta = lora_delta(a, b)
-            norm = torch.linalg.vector_norm(delta).item()
-            norms.append((base, norm))
-        modules.append(
-            {
-                "module": base,
-                "rank": rank,
-                "dtype": dtype,
-                "alpha_present": alpha_present,
-                "sparsity": sparsity,
-            }
-        )
+        module.update(rank=a.shape[0], dtype=str(a.dtype))
+        if not fast:
+            zeros = (a.float() == 0).sum().item() + (b.float() == 0).sum().item()
+            module["sparsity"] = zeros / (a.numel() + b.numel())
+            norms.append((base, lora_delta(a, b).norm().item()))
     norms.sort(key=lambda item: item[1], reverse=True)
     return {
         "key_count": len(keys),
         "lora_module_count": len(modules),
         "modules": modules,
-        "top_norm_layers": [
-            {"module": name, "norm": value} for name, value in norms[:top_n]
-        ],
+        "top_norm_layers": [{"module": name, "norm": value} for name, value in norms[:top_n]],
+        "timed_out": timed_out,
     }
 
 
-def check_adapter(
-    states: List[Dict[str, torch.Tensor]],
-) -> Tuple[bool, List[str], List[str]]:
-    errors: List[str] = []
-    warnings: List[str] = []
+def check_adapter(states):
+    errors, notices, shapes = [], [], {}
+    shared = None
     for index, state in enumerate(states):
-        bases = resolve_lora_bases([state], union=True)
-        mapping = collect_lora_bases(state)
-        for base in bases:
-            entry = mapping.get(base, {})
-            if "A" not in entry or "B" not in entry:
-                errors.append(f"file[{index}] missing pair for {base}")
-                continue
-            a = state[entry["A"]]
-            b = state[entry["B"]]
-            if a.ndim != 2 or b.ndim != 2:
-                errors.append(f"file[{index}] non-2d tensor for {base}")
-            if a.shape[0] != b.shape[1]:
-                errors.append(f"file[{index}] rank mismatch for {base}")
-        if not bases:
-            warnings.append(f"file[{index}] no lora keys detected")
-    if len(states) > 1:
-        shared = resolve_lora_bases(states, union=False)
-        if not shared:
-            errors.append("no shared lora modules across inputs")
-        for base in shared:
-            shapes = []
-            for state in states:
-                mapping = collect_lora_bases(state).get(base, {})
-                if "A" not in mapping or "B" not in mapping:
-                    errors.append(f"missing pair across inputs for {base}")
-                    shapes = []
-                    break
-                a = state[mapping["A"]]
-                b = state[mapping["B"]]
-                shapes.append((a.shape, b.shape))
-            if shapes and len(set(shapes)) > 1:
-                errors.append(f"shape mismatch across inputs for {base}")
-    return len(errors) == 0, errors, warnings
+        notices.extend(f"file[{index}] unsupported auxiliary tensor {key}"
+                       for key in state if _AUX.search(key))
+        try:
+            mapping = collect_lora_bases(state)
+        except ValueError as exc:
+            errors.append(f"file[{index}] {exc}")
+            continue
+        if not mapping:
+            notices.append(f"file[{index}] no lora keys detected")
+        shared = set(mapping) if shared is None else shared.intersection(mapping)
+        for base, entry in mapping.items():
+            try:
+                shape = _delta_shape(*_pair(state, entry))
+                if shapes.setdefault(base, shape) != shape:
+                    errors.append(f"shape mismatch across inputs for {base}")
+            except ValueError as exc:
+                errors.append(f"file[{index}] {base}: {exc}")
+    if len(states) > 1 and not shared:
+        errors.append("no shared lora modules across inputs")
+    return not errors, errors, notices
 
 
-def rank_sweep(
-    state: Dict[str, torch.Tensor],
-    ranks: List[int],
-    include: Optional[List[str]],
-    exclude: Optional[List[str]],
-) -> Dict[str, object]:
-    bases = resolve_lora_bases([state], union=True)
-    bases = filter_keys(bases, include or [], exclude or [])
-    results = {}
-    for rank in ranks:
-        per_module = {}
-        errors = []
-        for base in bases:
-            mapping = collect_lora_bases(state).get(base, {})
-            if "A" not in mapping or "B" not in mapping:
-                continue
-            a = state[mapping["A"]]
-            b = state[mapping["B"]]
-            delta = lora_delta(a, b)
-            u, s, vh = torch.linalg.svd(delta, full_matrices=False)
-            r = min(rank, s.numel())
-            s_root = s[:r].sqrt()
-            b_hat = u[:, :r] * s_root
-            a_hat = s_root[:, None] * vh[:r, :]
-            recon = b_hat @ a_hat
-            denom = torch.linalg.vector_norm(delta).item()
-            err = torch.linalg.vector_norm(delta - recon).item()
-            rel = 0.0 if denom == 0 else err / denom
-            per_module[base] = rel
-            errors.append(rel)
-        results[str(rank)] = {
-            "mean_error": float(sum(errors) / max(1, len(errors))),
-            "per_module": per_module,
-        }
+def rank_sweep(state, ranks, include, exclude):
+    mapping = collect_lora_bases(state)
+    results = {str(r): {"per_module": {}} for r in ranks}
+    for base in filter_keys(sorted(mapping), include or [], exclude or []):
+        delta = lora_delta(*_pair(state, mapping[base]))
+        singular = torch.linalg.svdvals(delta.flatten(1))
+        total = singular.norm().item()
+        for rank in ranks:
+            error = singular[rank:].norm().item() / total if total else 0.0
+            results[str(rank)]["per_module"][base] = error
+    for result in results.values():
+        values = result["per_module"].values()
+        result["mean_error"] = sum(values) / max(1, len(values))
     return results
 
 
@@ -1349,20 +1060,11 @@ def conflict_diagnostics(
     include: Optional[List[str]],
     exclude: Optional[List[str]],
 ) -> Dict[str, object]:
-    bases = resolve_lora_bases(states, union=False)
-    bases = filter_keys(bases, include or [], exclude or [])
+    maps = [collect_lora_bases(state) for state in states]
+    bases = filter_keys(resolve_keys(maps, False), include or [], exclude or [])
     report = {}
     for base in bases:
-        deltas = []
-        for state in states:
-            mapping = collect_lora_bases(state).get(base, {})
-            if "A" not in mapping or "B" not in mapping:
-                deltas = []
-                break
-            delta = lora_delta(state[mapping["A"]], state[mapping["B"]])
-            deltas.append(delta)
-        if not deltas:
-            continue
+        deltas = lora_deltas_from_pairs(_group(states, maps, base))
         pairwise = []
         for i in range(len(deltas)):
             for j in range(i + 1, len(deltas)):
@@ -1391,6 +1093,15 @@ def generate_weight_sets(
         if count == 2:
             for w in grid:
                 weights.append([w, 1.0 - w])
+        else:
+            seen = set()
+            for point in product(grid, repeat=count):
+                total = sum(point)
+                if total:
+                    normalized = tuple(w / total for w in point)
+                    if normalized not in seen:
+                        seen.add(normalized)
+                        weights.append(list(normalized))
         return weights
     if samples <= 0:
         samples = 10
